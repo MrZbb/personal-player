@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.Yingliu" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0D1016</item>
+        <item name="android:colorAccent">#66E4C2</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

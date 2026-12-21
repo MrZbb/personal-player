@@ -1,0 +1,413 @@
+package app.yingliu.player
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.*
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.*
+
+@Composable
+fun Confirm(
+    title: String,
+    explanation: String,
+    verb: String,
+    dismiss: () -> Unit,
+    action: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Label(title, 21, bold = true) },
+        text = { Label(explanation, 16, Dim, lines = 6) },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    dismiss()
+                    action()
+                }
+            ) {
+                Label(verb, 16, Heart, true)
+            }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Label("取消") } },
+    )
+}
+
+@Composable
+fun SourceDialog(m: PlayerModel) {
+    val old = m.editing
+    val device = m.suggestedDevice
+    var name by remember { mutableStateOf(old?.name ?: device?.name.orEmpty()) }
+    var address by remember {
+        mutableStateOf(old?.let { smbEndpoint(it.host, 445) } ?: device?.address.orEmpty())
+    }
+    var port by remember {
+        mutableStateOf(old?.port?.takeUnless { it == 445 }?.toString().orEmpty())
+    }
+    var path by remember {
+        mutableStateOf(
+            old?.let { listOf(it.share, it.root).filter(String::isNotBlank).joinToString("/") }
+                .orEmpty()
+        )
+    }
+    var user by remember { mutableStateOf(old?.user.orEmpty()) }
+    var password by remember { mutableStateOf("") }
+    var domain by remember { mutableStateOf(old?.domain.orEmpty()) }
+    var reveal by remember { mutableStateOf(false) }
+    var advanced by remember {
+        mutableStateOf(
+            old != null && (path.isNotBlank() || domain.isNotBlank() || port.isNotEmpty())
+        )
+    }
+    val formScroll = rememberScrollState()
+    LaunchedEffect(m.needsSharePath) { if (m.needsSharePath) advanced = true }
+    // Reveal the new fields once. Re-scrolling on every IME resize hides the focused field.
+    LaunchedEffect(advanced, m.needsSharePath) {
+        if (advanced && old == null) {
+            withFrameNanos {}
+            formScroll.scrollTo(formScroll.maxValue)
+        }
+    }
+    var remove by remember { mutableStateOf(false) }
+    @Composable
+    fun field(
+        title: String,
+        text: String,
+        hint: String,
+        modifier: Modifier = Modifier,
+        editable: Boolean = true,
+        secret: Boolean = false,
+        numeric: Boolean = false,
+        update: (String) -> Unit,
+    ) {
+        OutlinedTextField(
+            text,
+            {
+                m.formError = null
+                update(it)
+            },
+            modifier,
+            readOnly = !editable || m.connecting,
+            label = { Text(title) },
+            placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            singleLine = true,
+            shape = Round,
+            keyboardOptions =
+                KeyboardOptions(
+                    autoCorrectEnabled = false,
+                    keyboardType =
+                        when {
+                            secret -> KeyboardType.Password
+                            numeric -> KeyboardType.Number
+                            else -> KeyboardType.Text
+                        },
+                ),
+            visualTransformation =
+                if (secret && !reveal) PasswordVisualTransformation()
+                else VisualTransformation.None,
+            trailingIcon =
+                if (secret)
+                    ({
+                        Tool(
+                            if (reveal) I.VisibilityOff else I.Visibility,
+                            "显示或隐藏密码",
+                            Dim,
+                            edge = 40,
+                            glyph = 21,
+                        ) {
+                            reveal = !reveal
+                        }
+                    })
+                else null,
+        )
+    }
+    Dialog(
+        onDismissRequest = m::dismissForm,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            Modifier.imePadding()
+                .padding(16.dp)
+                .widthIn(max = 570.dp)
+                .fillMaxWidth()
+                .background(Rail, RoundedCornerShape(22.dp))
+                .padding(horizontal = 23.dp, vertical = 15.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(I.Dns, null, tint = Mint)
+                Label(
+                    if (old == null) "添加 SMB 服务器" else "管理服务器",
+                    21,
+                    bold = true,
+                    modifier = Modifier.padding(start = 10.dp).weight(1f),
+                )
+                Tool(I.Close, "取消", Dim) { m.dismissForm() }
+            }
+            if (m.pickingDevice) {
+                LanPicker(m, manual = { m.pickingDevice = false }) { selected ->
+                    if (address != selected.address || port.isNotBlank()) {
+                        password = ""
+                        user = ""
+                        domain = ""
+                        path = ""
+                        port = ""
+                        reveal = false
+                        advanced = false
+                    }
+                    name = selected.name
+                    address = selected.address
+                    m.pickingDevice = false
+                }
+                return@Column
+            }
+            val focus = LocalFocusManager.current
+            Column(
+                Modifier.weight(1f, fill = false).verticalScroll(formScroll),
+                verticalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                if (old == null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Label(
+                            "登录后选择共享文件夹，也可粘贴完整的 SMB 地址",
+                            14,
+                            Dim,
+                            modifier = Modifier.weight(1f),
+                            lines = 2,
+                        )
+                        TextButton(
+                            enabled = !m.connecting,
+                            onClick = {
+                                m.formError = null
+                                m.pickingDevice = true
+                                m.refreshDevices()
+                            },
+                        ) {
+                            Icon(I.WifiFind, null, Modifier.size(20.dp))
+                            Label(" 扫描局域网", 14, Mint, true)
+                        }
+                    }
+                } else Label("密码留空会保留原密码，其他地址或账号请添加新连接", 14, Dim, lines = 2)
+                field(
+                    "服务器地址",
+                    address,
+                    "192.168.1.20 或 smb://nas/Media",
+                    Modifier.fillMaxWidth(),
+                    old == null,
+                ) {
+                    address = it
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    field("用户名", user, "留空为访客", Modifier.weight(1f), old == null) { user = it }
+                    field(
+                        "密码",
+                        password,
+                        if (old == null) "可选" else "留空不改",
+                        Modifier.weight(1f),
+                        secret = true,
+                    ) {
+                        password = it
+                    }
+                }
+                field("显示名称", name, "可选，例如 家庭 NAS", Modifier.fillMaxWidth()) { name = it }
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clickable(enabled = !m.connecting) {
+                            focus.clearFocus()
+                            advanced = !advanced
+                        }
+                        .padding(vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Label("高级设置", 15, Dim, true)
+                    Icon(
+                        if (advanced) I.ExpandLess else I.ExpandMore,
+                        null,
+                        Modifier.size(20.dp),
+                        tint = Dim,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Label("共享路径、域、端口（选填）", 13, Dim)
+                }
+                if (advanced) {
+                    field(
+                        "共享名称 / 起始路径（可选）",
+                        path,
+                        "如 Media/电影，留空则登录后选择",
+                        Modifier.fillMaxWidth(),
+                        old == null,
+                    ) {
+                        path = it
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        field("域（可选）", domain, "普通账号留空", Modifier.weight(1f), old == null) {
+                            domain = it
+                        }
+                        field(
+                            "端口（可选）",
+                            port,
+                            "默认 445",
+                            Modifier.weight(1f),
+                            old == null,
+                            numeric = true,
+                        ) {
+                            port = it
+                        }
+                    }
+                }
+            }
+            m.formError?.let {
+                Label(it, 14, Heart, modifier = Modifier.padding(top = 6.dp), lines = 3)
+            }
+            Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (old != null)
+                    TextButton(onClick = { remove = true }, enabled = !m.connecting) {
+                        Label("移除连接", 15, Heart)
+                    }
+                Spacer(Modifier.weight(1f))
+                if (m.connecting) Busy(Modifier.padding(end = 12.dp))
+                Primary(if (m.connecting) "正在连接" else "连接并保存", I.Link, !m.connecting) {
+                    focus.clearFocus()
+                    m.connect(name, address, path, user, password, domain, port)
+                }
+            }
+        }
+    }
+    if (remove && old != null)
+        Confirm("移除连接？", "会清除此连接的本地索引、收藏、播放记录和密码。服务器上的文件会保留。", "移除", { remove = false }) {
+            m.dismissForm()
+            m.remove(old)
+        }
+}
+
+@Composable
+fun SettingsPage(m: PlayerModel) {
+    var clear by remember { mutableStateOf(false) }
+    @Composable
+    fun toggle(title: String, hint: String, checked: Boolean, update: (Boolean) -> Unit) {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable {
+                    update(!checked)
+                    m.saveSettings()
+                }
+                .padding(horizontal = 19.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Label(title, 17, bold = true)
+                Label(
+                    hint,
+                    14,
+                    Dim,
+                    modifier = Modifier.padding(top = 3.dp, end = 10.dp),
+                    lines = 2,
+                )
+            }
+            Switch(
+                checked,
+                {
+                    update(it)
+                    m.saveSettings()
+                },
+            )
+        }
+    }
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Gap),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Label("设置", 27, bold = true)
+        Label("播放", 15, Mint, true)
+        Column(Modifier.clip(Round).background(Panel)) {
+            toggle("记住播放位置", "再次打开时接着上次的位置播放", m.resume) { m.resume = it }
+            toggle("自动播放下一集", "按当前排序连播同一目录下的视频", m.auto) { m.auto = it }
+            toggle("硬件解码", "优先使用设备解码。遇到黑屏或花屏可关闭后重试", m.hw) { m.hw = it }
+            toggle("长按倍速", "播放时长按画面临时切换到 2 倍速", m.times) { m.times = it }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 19.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Label("字幕大小", 17, bold = true, modifier = Modifier.weight(1f))
+                Segments(listOf("小", "中", "大"), m.subSize) {
+                    m.subSize = it
+                    m.saveSettings()
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Label("服务器", 15, Mint, true, Modifier.weight(1f))
+            Tool(I.Add, "添加服务器", Mint) { m.showForm() }
+        }
+        m.sources.forEach { source ->
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(Round)
+                    .background(Panel)
+                    .clickable { m.showForm(source) }
+                    .padding(18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(I.Dns, null, tint = Dim)
+                Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+                    Label(source.name, 17, bold = true)
+                    Label(
+                        "${source.endpoint()}  ·  ${source.share.ifEmpty { "所有共享" }}  ·  ${source.user.ifBlank { "访客" }}",
+                        14,
+                        Dim,
+                    )
+                }
+                Icon(I.ChevronRight, "管理", tint = Dim)
+            }
+        }
+        Label("本地记录", 15, Mint, true)
+        TextButton(onClick = { clear = true }) { Label("清空播放记录", 16, Heart) }
+        Label(
+            "映流  ${BuildConfig.VERSION_NAME}   ·   ARM64   ·   基于 LibVLC 和 SMBJ",
+            14,
+            Dim,
+            lines = 2,
+        )
+        Label("双击暂停或播放，横滑快进快退，左侧上下调亮度，右侧上下调音量。", 14, Dim, lines = 3)
+    }
+    if (clear)
+        Confirm("清空播放记录？", "所有视频的续播位置将一并清空，收藏会保留。", "清空", { clear = false }) { m.clearHistory() }
+}
+
+@Composable
+fun Segments(labels: List<String>, selected: Int, change: (Int) -> Unit) {
+    Row(Modifier.clip(CircleShape).background(Panel).padding(3.dp)) {
+        labels.forEachIndexed { i, label ->
+            val on = selected == i
+            Label(
+                label,
+                15,
+                if (on) Paper else Dim,
+                on,
+                Modifier.clip(CircleShape)
+                    .background(if (on) Color(0xff353c48) else Color.Transparent)
+                    .clickable { change(i) }
+                    .padding(
+                        horizontal = if (LocalCompact.current) 11.dp else 16.dp,
+                        vertical = 8.dp,
+                    ),
+            )
+        }
+    }
+}

@@ -1,0 +1,15 @@
+/.local-tools/
+/local.properties
+.gradle/
+.kotlin/
+**/build/
+.idea/
+.DS_Store
+*.iml
+*.jks
+*.keystore
+*.p12
+*.apk
+*.apk.idsig
+/dist/
+/signing.properties

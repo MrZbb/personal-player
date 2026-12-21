@@ -1,0 +1,98 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+def signingFile = rootProject.file('signing.properties')
+def privateSigning = new Properties()
+if (signingFile.exists()) signingFile.withInputStream { privateSigning.load(it) }
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
+
+android {
+    namespace 'app.yingliu.player'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'app.yingliu.player'
+        minSdk 28
+        targetSdk 36
+        versionCode 3
+        versionName '0.1.2'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    signingConfigs {
+        if (signingFile.exists()) {
+            personal {
+                storeFile rootProject.file(privateSigning.getProperty('storeFile'))
+                storePassword privateSigning.getProperty('storePassword')
+                keyAlias 'yingliu'
+                keyPassword privateSigning.getProperty('storePassword')
+            }
+        }
+    }
+    buildTypes {
+        debug { applicationIdSuffix '.debug' }
+        release {
+            if (signingFile.exists()) signingConfig signingConfigs.personal
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging {
+        resources.excludes += ['META-INF/versions/**/OSGI-INF/**', 'META-INF/DEPENDENCIES',
+                               'META-INF/LICENSE*', 'META-INF/NOTICE*', 'META-INF/INDEX.LIST']
+    }
+}
+
+// DCE/RPC uses two java.rmi exception types when a reply is malformed. Android
+// lacks RMI. Compile the share-listing code with IOException for those errors.
+configurations { rpcSources }
+def rpcDir = layout.buildDirectory.dir('generated/sources/shareList/java')
+def prepareShareList = tasks.register('prepareShareList', Sync) {
+    from({ zipTree(configurations.rpcSources.singleFile) }) {
+        include 'com/rapid7/**/*.java'
+        exclude '**/mslsad/**', '**/msrrp/**', '**/mssamr/**', '**/msvcctl/**'
+        filteringCharset = 'UTF-8'
+        filter { String line ->
+            if (line.startsWith('import java.rmi.')) return null
+            line.replaceAll(/\b(?:Unmarshal|Marshal)Exception\b/, 'java.io.IOException')
+        }
+    }
+    into rpcDir
+}
+android.sourceSets.main.java.srcDir(rpcDir)
+tasks.named('preBuild') { dependsOn prepareShareList }
+
+dependencies {
+    implementation platform('androidx.compose:compose-bom:2025.06.01')
+    implementation 'androidx.activity:activity-compose:1.10.1'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel-compose:2.9.1'
+    implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.9.1'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.material:material-icons-extended:1.7.8'
+    implementation 'androidx.compose.ui:ui'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+    implementation 'org.videolan.android:libvlc-all:3.7.8'
+    implementation 'com.hierynomus:smbj:0.15.0'
+    rpcSources 'com.rapid7.client:dcerpc:0.12.13:sources@jar'
+    implementation 'com.google.guava:guava:33.5.0-android'
+    implementation 'org.apache.commons:commons-lang3:3.18.0'
+    implementation 'commons-io:commons-io:2.20.0'
+    implementation 'org.slf4j:slf4j-nop:2.0.18'
+    testImplementation 'junit:junit:4.13.2'
+}
