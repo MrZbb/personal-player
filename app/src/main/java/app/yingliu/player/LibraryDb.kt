@@ -15,7 +15,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 class KeyUnavailable : Exception()
 
-private object Vault {
+internal object Vault {
     private const val alias = "yingliu.sources.v1"
 
     @Synchronized
@@ -37,10 +37,12 @@ private object Vault {
         return generator.generateKey()
     }
 
-    private fun context(s: Source) =
-        listOf(s.id, s.host, s.port.toString(), s.share, s.user, s.domain)
-            .joinToString("\u0000")
-            .toByteArray()
+    private fun context(s: Source): ByteArray {
+        // Preserve the exact authenticated data used for pre-0.5 SMB credentials.
+        val fields = mutableListOf(s.id, s.host, s.port.toString(), s.share, s.user, s.domain)
+        if (s.kind != SourceKind.SMB) fields.add(s.kind.name)
+        return fields.joinToString("\u0000").toByteArray()
+    }
 
     fun encrypt(s: Source, text: String): ByteArray {
         if (text.isEmpty()) return byteArrayOf()
@@ -73,7 +75,7 @@ private object Vault {
     }
 }
 
-class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
+class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
     init {
         setWriteAheadLoggingEnabled(true)
     }
@@ -95,14 +97,36 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
             artwork TEXT DEFAULT '',poster TEXT DEFAULT '',hidden INTEGER DEFAULT 0, PRIMARY KEY(source,path))"""
         )
         db.execSQL("CREATE INDEX folders ON library(source,parent)")
+        addVersionTwo(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) addVersionTwo(db)
+    }
+
+    private fun addVersionTwo(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'SMB'")
+        for (column in listOf("progressAt", "favoriteAt")) {
+            db.execSQL("ALTER TABLE library ADD COLUMN $column INTEGER NOT NULL DEFAULT 0")
+        }
+        db.execSQL("UPDATE library SET progressAt=watched, favoriteAt=favorite")
+        for (column in listOf("onlineTitle", "onlinePlot", "onlinePoster", "onlineBackdrop")) {
+            db.execSQL("ALTER TABLE library ADD COLUMN $column TEXT NOT NULL DEFAULT ''")
+        }
+        db.execSQL(
+            """CREATE TABLE downloads(source TEXT REFERENCES sources(id) ON DELETE CASCADE,
+            path TEXT, size INTEGER, modified INTEGER, PRIMARY KEY(source,path))"""
+        )
+        db.execSQL(
+            """CREATE TABLE scans(source TEXT REFERENCES sources(id) ON DELETE CASCADE,
+            path TEXT, signature TEXT, PRIMARY KEY(source,path))"""
+        )
+    }
 
     fun sources() =
         readableDatabase
             .rawQuery(
-                "SELECT id,name,host,port,share,root,user,domain FROM sources ORDER BY rowid",
+                "SELECT id,name,host,port,share,root,user,domain,kind FROM sources ORDER BY rowid",
                 null,
             )
             .use { c ->
@@ -117,6 +141,7 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
                             c.getString(5),
                             c.getString(6),
                             c.getString(7),
+                            SourceKind.valueOf(c.getString(8)),
                         )
                     )
                 }
@@ -144,6 +169,7 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
                 put("root", source.root)
                 put("user", source.user)
                 put("domain", source.domain)
+                put("kind", source.kind.name)
                 put("secret", Vault.encrypt(source, password))
             }
         val db = writableDatabase
@@ -155,7 +181,7 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
         writableDatabase.delete("sources", "id=?", arrayOf(source.id))
     }
 
-    private fun Cursor.item() =
+    private fun Cursor.item(online: Boolean = true) =
         Entry(
             getString(0),
             getString(1),
@@ -166,18 +192,24 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
             getLong(7),
             getLong(8),
             getInt(9) != 0,
-            getString(10),
-            getString(11),
+            getString(10).ifEmpty { if (online) getString(19) else "" },
+            getString(11).ifEmpty { if (online) getString(20) else "" },
             getInt(12),
             getInt(13),
-            getString(14),
-            getString(15),
+            getString(14).let {
+                if (online && (it.isEmpty() || it.endsWith("-t.jpg"))) getString(22).ifEmpty { it }
+                else it
+            },
+            getString(15).ifEmpty { if (online) getString(21) else "" },
             getInt(16) != 0,
         )
 
     fun entries() =
         readableDatabase
-            .rawQuery("SELECT * FROM library WHERE hidden=0 OR favorite=1 OR watched>0", null)
+            .rawQuery(
+                "SELECT * FROM library WHERE hidden=0 OR favorite=1 OR watched>0 OR $hasDownload",
+                null,
+            )
             .use { c -> buildList { while (c.moveToNext()) add(c.item()) } }
 
     fun video(id: String, path: String) =
@@ -186,13 +218,95 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
                 "SELECT * FROM library WHERE source=? AND path=? AND hidden=0 AND folder=0",
                 arrayOf(id, path),
             )
-            .use { if (it.moveToFirst()) it.item() else null }
+            .use { if (it.moveToFirst()) it.item(online = false) else null }
 
-    /** Update only file metadata. Never replace playback state with a stale copy from a scan. */
-    fun index(source: Source, directory: String, files: List<Entry>) {
+    private val hasDownload =
+        "EXISTS (SELECT 1 FROM downloads d WHERE d.source=library.source AND d.path=library.path)"
+
+    fun registerDownload(e: Entry) {
+        writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO downloads VALUES(?,?,?,?)",
+            arrayOf(e.source, e.path, e.size, e.modified),
+        )
+    }
+
+    fun forgetDownload(e: Entry) {
+        writableDatabase.delete("downloads", "source=? AND path=?", arrayOf(e.source, e.path))
+    }
+
+    fun downloads(): List<Entry> =
+        readableDatabase.rawQuery("SELECT source,path,size,modified FROM downloads", null).use { c
+            ->
+            buildList {
+                while (c.moveToNext()) add(
+                    Entry(
+                        c.getString(0),
+                        c.getString(1),
+                        size = c.getLong(2),
+                        modified = c.getLong(3),
+                    )
+                )
+            }
+        }
+
+    fun inspected(source: String, path: String, signature: String): Boolean =
+        readableDatabase
+            .rawQuery(
+                "SELECT 1 FROM scans WHERE source=? AND path=? AND signature=?",
+                arrayOf(source, path, signature),
+            )
+            .use { it.moveToFirst() }
+
+    fun markInspected(source: Source, directory: String, signature: String) {
+        // A newer browse may have changed this listing while metadata was being read.
+        writableDatabase.execSQL(
+            "UPDATE scans SET signature=? WHERE source=? AND path=? AND signature=?",
+            arrayOf(signature, source.id, directory, "pending:$signature"),
+        )
+    }
+
+    fun onlineMetadata(items: List<Entry>, info: OnlineInfo) {
         val db = writableDatabase
         db.beginTransaction()
         try {
+            for (e in items) {
+                db.execSQL(
+                    """UPDATE library SET onlineTitle=?,onlinePlot=?,onlinePoster=?,onlineBackdrop=?
+                  WHERE source=? AND path=? AND modified=? AND size=? AND hidden=0""",
+                    arrayOf(
+                        e.episodeInfo()?.let { info.title + " · " + it.label } ?: info.title,
+                        info.plot,
+                        info.poster,
+                        info.backdrop,
+                        e.source,
+                        e.path,
+                        e.modified,
+                        e.size,
+                    ),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Update only file metadata. Never replace playback state with a stale copy from a scan. */
+    fun index(
+        source: Source,
+        directory: String,
+        files: List<Entry>,
+        signature: String = directorySignature(files),
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (!inspected(source.id, directory, signature)) {
+                db.execSQL(
+                    "INSERT OR REPLACE INTO scans VALUES (?,?,?)",
+                    arrayOf(source.id, directory, "pending:$signature"),
+                )
+            }
             db.execSQL(
                 "UPDATE library SET hidden=1 WHERE source=? AND parent=?",
                 arrayOf(source.id, directory),
@@ -211,7 +325,8 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
                     }
                 db.execSQL(
                     """UPDATE library SET artwork='',poster='',title='',description='',duration=0,
-                    progress=0,watched=0,width=0,height=0 WHERE source=? AND path=? AND (modified<>? OR size<>?)""",
+                    progress=0,watched=0,progressAt=0,width=0,height=0,
+                    onlineTitle='',onlinePlot='',onlinePoster='',onlineBackdrop='' WHERE source=? AND path=? AND (modified<>? OR size<>?)""",
                     arrayOf<Any>(source.id, item.path, item.modified, item.size),
                 )
                 if (
@@ -232,6 +347,11 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
                 .use { missing ->
                     while (missing.moveToNext()) {
                         val prefix = missing.getString(0) + "/"
+                        db.delete(
+                            "scans",
+                            "source=? AND (path=? OR instr(path,?)=1)",
+                            arrayOf(source.id, missing.getString(0), prefix),
+                        )
                         db.execSQL(
                             "UPDATE library SET hidden=1 WHERE source=? AND instr(path,?)=1",
                             arrayOf(source.id, prefix),
@@ -239,7 +359,11 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
                     }
                 }
             db.execSQL(
-                "DELETE FROM library WHERE source=? AND hidden=1 AND watched=0 AND favorite=0",
+                "DELETE FROM scans WHERE source=? AND path IN (SELECT path FROM library WHERE source=? AND parent=? AND hidden=1)",
+                arrayOf(source.id, source.id, directory),
+            )
+            db.execSQL(
+                "DELETE FROM library WHERE source=? AND hidden=1 AND watched=0 AND favorite=0 AND NOT $hasDownload",
                 arrayOf(source.id),
             )
             db.setTransactionSuccessful()
@@ -262,14 +386,24 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
                 val where = "source=? AND path=? AND folder=0"
                 val indexed =
                     db.rawQuery("SELECT * FROM library WHERE $where", args).use {
-                        if (it.moveToFirst()) it.item() else null
+                        if (it.moveToFirst()) it.item(online = false) else null
                     } ?: continue
                 // Different accounts can have distinct home shares under the same name.
                 if (
                     connection.id != origin.id && !indexed.matchesRemote(video.size, video.modified)
                 )
                     continue
-                db.delete("library", where, args)
+                // Deleting the server copy never deletes the user's offline copy.
+                db.delete("library", "$where AND NOT $hasDownload", args)
+                db.execSQL(
+                    "UPDATE library SET hidden=1,watched=0,progress=0,favorite=0,progressAt=0,favoriteAt=0 WHERE $where",
+                    args,
+                )
+                db.delete(
+                    "scans",
+                    "source=? AND path IN (?,?)",
+                    arrayOf(connection.id, parent(path), path),
+                )
                 removed.add(indexed)
             }
             db.setTransactionSuccessful()
@@ -279,7 +413,7 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
         return removed
     }
 
-    fun metadata(e: Entry) {
+    fun metadata(e: Entry, signature: String) {
         val values =
             ContentValues().apply {
                 put("title", e.title)
@@ -290,30 +424,50 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 1) {
                 put("width", e.width)
                 put("height", e.height)
             }
-        writableDatabase.update(
-            "library",
-            values,
-            "source=? AND path=? AND modified=? AND size=?",
-            arrayOf(e.source, e.path, e.modified.toString(), e.size.toString()),
-        )
+        val written =
+            writableDatabase.update(
+                "library",
+                values,
+                "source=? AND path=? AND modified=? AND size=? AND hidden=0",
+                arrayOf(e.source, e.path, e.modified.toString(), e.size.toString()),
+            )
+        if (written > 0)
+            writableDatabase.execSQL(
+                "INSERT OR REPLACE INTO scans VALUES (?,?,?)",
+                arrayOf(e.source, e.path, signature),
+            )
     }
 
     fun favorite(e: Entry) {
         writableDatabase.execSQL(
-            "UPDATE library SET favorite=1-favorite WHERE source=? AND path=?",
-            arrayOf(e.source, e.path),
+            "UPDATE library SET favorite=1-favorite,favoriteAt=? WHERE source=? AND path=?",
+            arrayOf(System.currentTimeMillis(), e.source, e.path),
         )
     }
 
     fun remember(e: Entry, time: Long, duration: Long) {
+        val stamp = System.currentTimeMillis()
         writableDatabase.execSQL(
-            """UPDATE library SET progress=?, watched=?, duration=CASE WHEN ?>0 THEN ? ELSE duration END
-            WHERE source=? AND path=?""",
-            arrayOf<Any>(time, System.currentTimeMillis(), duration, duration, e.source, e.path),
+            """UPDATE library SET progress=?, watched=?, progressAt=?, duration=CASE WHEN ?>0 THEN ? ELSE duration END
+            WHERE source=? AND path=? AND size=? AND modified=?""",
+            arrayOf<Any>(
+                time,
+                stamp,
+                stamp,
+                duration,
+                duration,
+                e.source,
+                e.path,
+                e.size,
+                e.modified,
+            ),
         )
     }
 
     fun clearHistory() {
-        writableDatabase.execSQL("UPDATE library SET progress=0,watched=0")
+        writableDatabase.execSQL(
+            "UPDATE library SET progress=0,watched=0,progressAt=? WHERE watched>0",
+            arrayOf(System.currentTimeMillis()),
+        )
     }
 }

@@ -21,6 +21,24 @@ fun readBitmap(bytes: ByteArray, max: Int = 1080): Bitmap? {
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
 }
 
+internal data class ArtFiles(val nfo: Entry?, val poster: Entry?, val backdrop: Entry?) {
+    fun signature(item: Entry) = directorySignature(listOfNotNull(item, nfo, poster, backdrop))
+}
+
+internal fun Entry.artFiles(siblings: Map<String, Entry>, single: Boolean): ArtFiles {
+    val stem = name.stem().lowercase()
+    fun picture(vararg names: String): Entry? =
+        names.firstNotNullOfOrNull { name ->
+            listOf("jpg", "jpeg", "png", "webp").firstNotNullOfOrNull { siblings["$name.$it"] }
+        }
+    return ArtFiles(
+        siblings["$stem.nfo"] ?: if (single) siblings["movie.nfo"] else null,
+        picture("$stem-poster", stem) ?: if (single) picture("poster", "folder") else null,
+        picture("$stem-fanart", "$stem-thumb")
+            ?: if (single) picture("fanart", "backdrop") else null,
+    )
+}
+
 class Art(private val ctx: Context) {
     private val dir = File(ctx.cacheDir, "covers").apply { mkdirs() }
 
@@ -64,14 +82,9 @@ class Art(private val ctx: Context) {
         return file.name
     }
 
-    fun inspect(share: Share, item: Entry, siblings: Map<String, Entry>, single: Boolean): Entry {
-        val stem = item.name.stem().lowercase()
-        val nfo = siblings["$stem.nfo"] ?: if (single) siblings["movie.nfo"] else null
-        val meta = nfo?.let { runCatching { parseNfo(share.small(it, 1024 * 1024)) }.getOrNull() }
-        fun sidecar(vararg names: String): Entry? =
-            names.firstNotNullOfOrNull { name ->
-                listOf("jpg", "jpeg", "png", "webp").firstNotNullOfOrNull { siblings["$name.$it"] }
-            }
+    internal fun inspect(share: Share, item: Entry, files: ArtFiles): Entry {
+        val meta =
+            files.nfo?.let { runCatching { parseNfo(share.small(it, 1024 * 1024)) }.getOrNull() }
         fun cover(entry: Entry?, kind: String) =
             entry?.let {
                 runCatching {
@@ -81,17 +94,8 @@ class Art(private val ctx: Context) {
                     }
                     .getOrNull()
             }
-        val poster =
-            cover(
-                sidecar("$stem-poster", stem) ?: if (single) sidecar("poster", "folder") else null,
-                "p",
-            )
-        var backdrop =
-            cover(
-                sidecar("$stem-fanart", "$stem-thumb")
-                    ?: if (single) sidecar("fanart", "backdrop") else null,
-                "b",
-            )
+        val poster = cover(files.poster, "p")
+        var backdrop = cover(files.backdrop, "b")
         var duration = item.duration
         var width = item.width
         var height = item.height
@@ -103,7 +107,7 @@ class Art(private val ctx: Context) {
                 share.open(item.path).use { file ->
                     var remaining = 12 * 1024 * 1024
                     val window =
-                        ReadWindow(item.size, 256 * 1024) { at, buffer, size ->
+                        ReadWindow(file.length, 256 * 1024) { at, buffer, size ->
                             if (remaining <= 0) throw IOException("Thumbnail budget")
                             file.read(buffer, at, 0, minOf(size, remaining)).also {
                                 remaining -= it
@@ -113,7 +117,7 @@ class Art(private val ctx: Context) {
                         object : MediaDataSource() {
                             override fun close() = Unit
 
-                            override fun getSize() = item.size
+                            override fun getSize() = file.length
 
                             override fun readAt(
                                 position: Long,
@@ -121,7 +125,7 @@ class Art(private val ctx: Context) {
                                 offset: Int,
                                 size: Int,
                             ): Int {
-                                if (position >= item.size || position < 0) return -1
+                                if (position >= file.length || position < 0) return -1
                                 return try {
                                     window.read(position, buffer, offset, size)
                                 } catch (e: Exception) {

@@ -84,14 +84,13 @@ fun Welcome(m: PlayerModel) {
             bold = true,
         )
         Label(
-            if (m.sources.isEmpty()) "自动查找局域网内的 NAS 或电脑，\n从 SMB 共享直接播放，自动记住进度。"
-            else "在文件页打开视频，或扫描目录生成影视库。",
+            if (m.sources.isEmpty()) "连接 NAS、电脑或本地文件夹，\n直接播放，自动记住进度。" else "在文件页打开视频，或扫描目录生成影视库。",
             16,
             Dim,
             modifier = Modifier.padding(top = 10.dp, bottom = 26.dp),
             lines = 4,
         )
-        if (m.sources.isEmpty()) Primary("添加 SMB 服务器", I.Add) { m.showForm() }
+        if (m.sources.isEmpty()) Primary("添加媒体来源", I.Add) { m.showForm() }
         else Primary("浏览文件", I.FolderOpen) { m.nav(Page.Files) }
     }
     Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xff10171e), Night)))) {
@@ -120,19 +119,26 @@ fun Welcome(m: PlayerModel) {
 
 @Composable
 fun Home(m: PlayerModel) {
-    val videos = remember(m.entries) { m.entries.filter { !it.folder && !it.hidden } }
+    val library = m.tools.publicLibrary
+    val videos = remember(library) { library.filter { !it.folder && !it.hidden } }
     if (videos.isEmpty()) {
         Welcome(m)
         return
     }
-    val history =
+    val series = remember(videos) { groupSeries(videos) }
+    val history = remember(videos) { continuationShelf(videos, series.values) }
+    val recent =
         remember(videos) {
-            videos.filter { it.watched > 0 && !it.completed }.sortedByDescending { it.watched }
+            videos
+                .sortedByDescending { it.modified }
+                .distinctBy { it.episodeInfo()?.groupKey ?: it.key }
+                .map { e -> e.episodeInfo()?.let { series[it.groupKey]?.selected } ?: e }
         }
-    val recent = remember(videos) { videos.sortedByDescending { it.modified } }
     val hero =
         remember(history, recent) {
-            (history.take(5) + recent.take(5)).distinctBy { it.key }.take(5)
+            (history.take(5) + recent.take(5))
+                .distinctBy { it.episodeInfo()?.groupKey ?: it.key }
+                .take(5)
         }
     val pager = rememberPagerState(pageCount = { hero.size })
     val scope = rememberCoroutineScope()
@@ -150,11 +156,14 @@ fun Home(m: PlayerModel) {
                 Box(Modifier.fillMaxWidth().height(heroHeight)) {
                     HorizontalPager(pager, Modifier.fillMaxSize()) { idx ->
                         val e = hero[idx]
+                        val episode = e.episodeInfo()
+                        val group = episode?.let { series[it.groupKey] }
+                        val title = e.showTitle(group)
                         val active = m.resume && e.progress > 0 && !e.completed
                         val src = m.sources.firstOrNull { it.id == e.source }
                         Box(Modifier.fillMaxSize()) {
                             Poster(
-                                e,
+                                e.withCover(group),
                                 modifier =
                                     Modifier.align(Alignment.CenterEnd)
                                         .fillMaxHeight()
@@ -188,9 +197,11 @@ fun Home(m: PlayerModel) {
                                 verticalArrangement = Arrangement.Center,
                             ) {
                                 if (small) Spacer(Modifier.height(18.dp))
+                                if (episode != null)
+                                    Label(e.episodeLabel(group), 15, Mint, bold = true)
                                 Label(
-                                    e.display,
-                                    if (small) 31 else if (e.display.length > 12) 34 else 44,
+                                    title,
+                                    if (small) 31 else if (title.length > 12) 34 else 44,
                                     bold = true,
                                 )
                                 Row(
@@ -240,7 +251,12 @@ fun Home(m: PlayerModel) {
                                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Primary(if (active) "继续播放" else "播放") { m.play(e) }
+                                    Primary(
+                                        if (active) "继续播放"
+                                        else if (episode != null && e in history) "继续追剧" else "播放"
+                                    ) {
+                                        m.play(e)
+                                    }
                                     HeartButton(e, m, Color.White.copy(.12f))
                                     Tool(I.Info, "影片详情", bg = Color.White.copy(.12f)) {
                                         m.detailId = e.key
@@ -253,6 +269,7 @@ fun Home(m: PlayerModel) {
                         Modifier.align(Alignment.TopEnd).padding(end = gap, top = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(9.dp),
                     ) {
+                        Tool(I.Download, "离线下载", bg = Night.copy(.54f)) { m.downloads.show = true }
                         Tool(I.Search, "搜索", bg = Night.copy(.54f)) { m.nav(Page.Search) }
                         Tool(I.History, "播放记录", bg = Night.copy(.54f)) { m.nav(Page.History) }
                     }
@@ -290,13 +307,18 @@ fun Home(m: PlayerModel) {
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     items(history.ifEmpty { recent }.take(20), key = { it.key }) { e ->
-                        Clip(e, m, Modifier.width(itemWidth))
+                        Clip(
+                            e,
+                            m,
+                            Modifier.width(itemWidth),
+                            group = e.episodeInfo()?.let { series[it.groupKey] },
+                        )
                     }
                 }
                 Spacer(Modifier.height(10.dp))
             }
             item {
-                val folders = m.entries.filter { it.folder && !it.hidden }
+                val folders = library.filter { it.folder && !it.hidden }
                 val favorites = folders.filter { it.favorite }
                 val picks =
                     (favorites +
@@ -306,16 +328,17 @@ fun Home(m: PlayerModel) {
                             folders)
                         .distinctBy { it.key }
                         .take(12)
-                ShelfHeader(if (picks.isEmpty()) "服务器" else "常用文件夹", "全部文件") { m.nav(Page.Files) }
+                ShelfHeader(if (picks.isEmpty()) "媒体来源" else "常用文件夹", "全部文件") { m.nav(Page.Files) }
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = gap),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     if (picks.isEmpty())
-                        itemsIndexed(m.sources) { i, s ->
+                        itemsIndexed(m.sources.filterNot { m.tools.isPrivate(it, it.root) }) { i, s
+                            ->
                             FolderTile(
                                 s.name,
-                                s.share.ifEmpty { "共享文件夹" },
+                                s.share.ifEmpty { s.kind.label },
                                 i,
                                 Modifier.width(dirWidth),
                             ) {
@@ -377,12 +400,13 @@ fun FolderTile(title: String, hint: String, index: Int, modifier: Modifier, clic
 }
 
 @Composable
-fun Clip(
+internal fun Clip(
     e: Entry,
     m: PlayerModel,
     modifier: Modifier = Modifier,
     poster: Boolean = false,
     file: Boolean = false,
+    group: Series? = null,
 ) {
     Column(
         modifier.clip(Round).clickable {
@@ -395,7 +419,7 @@ fun Clip(
                     Icon(I.Folder, null, Modifier.size(62.dp), tint = folderColors[0])
                 }
             else {
-                Poster(e, poster, Modifier.fillMaxSize())
+                Poster(e.withCover(group), poster, Modifier.fillMaxSize())
                 val time =
                     when {
                         e.completed -> "已看完"
@@ -421,7 +445,7 @@ fun Clip(
         }
         Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Label(
-                if (file) e.name else e.display,
+                if (file) e.name else e.shortTitle(group),
                 if (poster) 15 else 16,
                 bold = true,
                 modifier = Modifier.weight(1f).padding(vertical = 3.dp),

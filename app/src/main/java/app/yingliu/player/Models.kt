@@ -4,6 +4,14 @@ import java.net.URI
 import java.util.Locale
 import java.util.UUID
 
+enum class SourceKind(val label: String) {
+    SMB("SMB"),
+    DAV("WebDAV"),
+    LOCAL("本地 / U 盘"),
+    FTP("FTP"),
+    NFS("NFS"),
+}
+
 data class Source(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -13,9 +21,15 @@ data class Source(
     val root: String = "",
     val user: String = "",
     val domain: String = "",
+    val kind: SourceKind = SourceKind.SMB,
 )
 
-fun Source.endpoint() = smbEndpoint(host, port)
+fun Source.endpoint() =
+    when (kind) {
+        SourceKind.SMB -> smbEndpoint(host, port)
+        SourceKind.LOCAL -> kind.label
+        else -> "$domain://${if (':' in host) "[$host]" else host}:$port"
+    }
 
 internal fun smbEndpoint(host: String, port: Int): String {
     val address = if (':' in host) "[$host]" else host
@@ -117,11 +131,20 @@ internal fun validSegment(name: String) =
         name != ".." &&
         name.none { it.isISOControl() || it in "/\\:*?\"<>|" }
 
+internal fun validMediaSegment(name: String) =
+    name.isNotBlank() &&
+        name != "." &&
+        name != ".." &&
+        name.none { it.isISOControl() || it in "/\\" }
+
 fun Source.allows(path: String) =
     (root.isEmpty() || path == root || path.startsWith("$root/")) &&
-        (path.isEmpty() || path.split('/').all(::validSegment))
+        (path.isEmpty() ||
+            path.split('/').all {
+                if (kind == SourceKind.SMB) validSegment(it) else validMediaSegment(it)
+            })
 
-fun Source.isServerRoot(path: String) = share.isEmpty() && path.isEmpty()
+fun Source.isServerRoot(path: String) = kind == SourceKind.SMB && share.isEmpty() && path.isEmpty()
 
 // A server-wide connection stores the share in the first path segment. A direct
 // connection keeps its existing share-relative keys, including any start folder.
@@ -134,7 +157,7 @@ data class RemotePath(val share: String, val relative: String) {
 }
 
 fun Source.remotePath(path: String): RemotePath {
-    require(allows(path) && !isServerRoot(path))
+    require(kind == SourceKind.SMB && allows(path) && !isServerRoot(path))
     val remote =
         if (share.isEmpty()) RemotePath(path.substringBefore('/'), path.substringAfter('/', ""))
         else RemotePath(share, path)
@@ -149,7 +172,8 @@ internal fun visibleShares(items: List<Pair<String, Int>>) =
         .distinctBy { it.lowercase(Locale.ROOT) }
 
 internal fun Source.canDelete(video: Entry): Boolean =
-    video.source == id &&
+    kind == SourceKind.SMB &&
+        video.source == id &&
         !video.folder &&
         !video.hidden &&
         video.name.ext() in movieExt &&
@@ -167,6 +191,7 @@ internal fun Entry.matchesRemote(size: Long, modified: Long) =
     this.size == size && this.modified == modified
 
 internal fun Source.indexPathFor(origin: Source, remote: RemotePath): String? {
+    if (kind != SourceKind.SMB || origin.kind != SourceKind.SMB) return null
     if (!host.equals(origin.host, ignoreCase = true) || port != origin.port) return null
     val key =
         when {
@@ -241,11 +266,11 @@ data class Entry(
                 else -> name.ext().uppercase(Locale.ROOT)
             }
 
+    internal val parsedEpisode: EpisodeInfo? by
+        lazy(LazyThreadSafetyMode.PUBLICATION) { parseEpisodeInfo() }
+
     val series
-        get() =
-            Regex("""(?i)s\d{1,2}e\d+|第\s*\d+\s*集|(?:^|[ ._-])ep?\d+""").containsMatchIn(name) ||
-                "剧集" in path ||
-                "电视剧" in path
+        get() = parsedEpisode != null || "剧集" in path || "电视剧" in path
 }
 
 fun clock(ms: Long): String {

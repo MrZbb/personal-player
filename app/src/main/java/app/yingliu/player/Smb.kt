@@ -1,5 +1,6 @@
 package app.yingliu.player
 
+import android.content.ContentResolver
 import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
@@ -22,7 +23,6 @@ import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
-import com.hierynomus.smbj.share.File as SmbFile
 import com.rapid7.client.dcerpc.mssrvs.ServerService
 import com.rapid7.client.dcerpc.transport.SMBTransportFactories
 import java.io.Closeable
@@ -67,6 +67,9 @@ fun errorText(error: Throwable): String {
     if (error is ShareListUnavailable) return "已登录，但无法获取共享列表。请在高级设置中填写共享名称"
     if (error is UnexpectedGuest) return "服务器仅允许访客访问，请核对账号或留空使用访客模式"
     val causes = generateSequence(error) { it.cause }.take(8).toList()
+    causes.filterIsInstance<SourceProblem>().firstOrNull()?.let {
+        return it.hint
+    }
     if (causes.any { it is UnknownHostException }) return "找不到主机，请核对 IP 地址或主机名"
     if (causes.any { it is KeyUnavailable }) return "已保存的密码无法读取，请编辑连接并重新输入密码"
     return when (causes.filterIsInstance<SMBApiException>().firstOrNull()?.status) {
@@ -79,12 +82,124 @@ fun errorText(error: Throwable): String {
     }
 }
 
-class Share
-private constructor(
+/** All backends provide positional, bounded reads with 64-bit offsets. */
+abstract class ShareFile(val length: Long) : Closeable {
+    init {
+        require(length >= 0)
+    }
+
+    fun read(buffer: ByteArray, at: Long, offset: Int, size: Int): Int {
+        require(at >= 0 && offset >= 0 && size >= 0 && offset <= buffer.size - size)
+        if (at >= length || size == 0) return 0
+        val want = minOf(length - at, size.toLong()).toInt()
+        val read = readAt(buffer, at, offset, want)
+        if (read !in 1..want) throw IOException("Unexpected file length")
+        return read
+    }
+
+    protected abstract fun readAt(buffer: ByteArray, at: Long, offset: Int, size: Int): Int
+
+    override fun close() = Unit
+}
+
+internal class SourceProblem(val hint: String, cause: Throwable? = null) : IOException(hint, cause)
+
+abstract class Share(private val location: Source) : Closeable {
+    companion object {
+        private lateinit var resolver: ContentResolver
+
+        fun initialize(context: Context) {
+            resolver = context.applicationContext.contentResolver
+        }
+
+        fun persistAccess(source: Source) {
+            if (source.kind == SourceKind.LOCAL) LocalShare.access(resolver, source, true)
+        }
+
+        fun releaseAccess(source: Source) {
+            if (source.kind == SourceKind.LOCAL)
+                runCatching { LocalShare.access(resolver, source, false) }
+        }
+
+        fun connect(source: Source, password: CharArray): Share =
+            try {
+                source.reading {
+                    when (source.kind) {
+                        SourceKind.SMB -> SmbShare.connect(source, password)
+                        SourceKind.DAV -> DavShare(source, password)
+                        SourceKind.FTP -> FtpShare(source, password)
+                        SourceKind.NFS -> NfsShare(source)
+                        SourceKind.LOCAL -> LocalShare(resolver, source)
+                    }
+                }
+            } finally {
+                password.fill('\u0000')
+            }
+    }
+
+    fun list(path: String): List<Entry> {
+        require(location.allows(path))
+        return location.reading { listFiles(path) }
+    }
+
+    fun open(path: String): ShareFile {
+        require(path.isNotEmpty() && location.allows(path))
+        return location.reading { openFile(path) }
+    }
+
+    protected abstract fun listFiles(path: String): List<Entry>
+
+    protected abstract fun openFile(path: String): ShareFile
+
+    open fun deleteVideo(video: Entry) {
+        throw SourceProblem("此来源仅支持读取")
+    }
+
+    fun small(item: Entry, maxBytes: Int): ByteArray {
+        require(item.source == location.id && !item.folder)
+        require(item.size in 0L..maxBytes.toLong())
+        open(item.path).use { file ->
+            require(file.length in 1L..maxBytes.toLong())
+            val bytes = ByteArray(file.length.toInt())
+            var offset = 0
+            while (offset < bytes.size) {
+                val n = file.read(bytes, offset.toLong(), offset, bytes.size - offset)
+                if (n <= 0) throw IOException("Short read")
+                offset += n
+            }
+            return bytes
+        }
+    }
+
+    override fun close() = Unit
+}
+
+private inline fun <T> Source.reading(read: () -> T): T =
+    try {
+        read()
+    } catch (e: Exception) {
+        if (
+            kind == SourceKind.SMB ||
+                e is SourceProblem ||
+                e is UnknownHostException ||
+                e is java.util.concurrent.CancellationException
+        )
+            throw e
+        val hint =
+            when {
+                e is javax.net.ssl.SSLException -> "证书验证失败，请检查服务器证书和地址"
+                kind == SourceKind.LOCAL -> "无法读取目录，请确认存储设备已连接并重新授权"
+                kind == SourceKind.NFS -> "无法读取 NFS，请核对导出路径、NFSv3 和客户端端口权限"
+                else -> "无法读取 ${kind.label}，请检查网络、服务器地址和读取权限"
+            }
+        throw SourceProblem(hint, e)
+    }
+
+private class SmbShare(
     private val source: Source,
     private val client: SMBClient,
     private val session: Session,
-) : Closeable {
+) : Share(source) {
     companion object {
         fun connect(source: Source, password: CharArray): Share {
             val client =
@@ -103,12 +218,10 @@ private constructor(
                 val session = connection.authenticate(auth)
                 if (source.user.isNotBlank() && (session.isGuest || session.isAnonymous))
                     throw UnexpectedGuest()
-                return Share(source, client, session)
+                return SmbShare(source, client, session)
             } catch (e: Throwable) {
                 client.close()
                 throw e
-            } finally {
-                password.fill('\u0000')
             }
         }
     }
@@ -128,7 +241,7 @@ private constructor(
         return names.map { Entry(source.id, it, folder = true) }
     }
 
-    fun list(path: String): List<Entry> {
+    override fun listFiles(path: String): List<Entry> {
         if (source.isServerRoot(path)) return shares()
         val remote = source.remotePath(path)
         return disk(remote).list(remote.smbPath).mapNotNull { file ->
@@ -136,9 +249,7 @@ private constructor(
             if (
                 file.fileAttributes and FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT.value != 0L ||
                     !validSegment(name) ||
-                    name.startsWith('.') ||
-                    name in
-                        listOf("@eaDir", "#recycle", "System Volume Information", "\$RECYCLE.BIN")
+                    !listedName(name)
             )
                 null
             else
@@ -152,21 +263,34 @@ private constructor(
         }
     }
 
-    fun open(path: String): SmbFile {
+    override fun openFile(path: String): ShareFile {
         val remote = source.remotePath(path)
         require(remote.relative.isNotEmpty())
-        return disk(remote)
-            .openFile(
-                remote.smbPath,
-                setOf(AccessMask.FILE_READ_DATA, AccessMask.FILE_READ_ATTRIBUTES),
-                null,
-                SMB2ShareAccess.ALL,
-                SMB2CreateDisposition.FILE_OPEN,
-                null,
-            )
+        val handle =
+            disk(remote)
+                .openFile(
+                    remote.smbPath,
+                    setOf(AccessMask.FILE_READ_DATA, AccessMask.FILE_READ_ATTRIBUTES),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    null,
+                )
+        return try {
+            val length = handle.getFileInformation(FileStandardInformation::class.java).endOfFile
+            object : ShareFile(length) {
+                override fun readAt(buffer: ByteArray, at: Long, offset: Int, size: Int) =
+                    handle.read(buffer, at, offset, size)
+
+                override fun close() = handle.close()
+            }
+        } catch (e: Throwable) {
+            runCatching { handle.close() }
+            throw e
+        }
     }
 
-    fun deleteVideo(video: Entry) {
+    override fun deleteVideo(video: Entry) {
         require(source.canDelete(video))
         val remote = source.remotePath(video.path)
         val disk = disk(remote)
@@ -196,20 +320,6 @@ private constructor(
                 file.deleteOnClose()
             }
         if (disk.fileExists(remote.smbPath)) throw DeleteUnconfirmed()
-    }
-
-    fun small(item: Entry, maxBytes: Int): ByteArray {
-        require(item.size in 1L..maxBytes.toLong())
-        val bytes = ByteArray(item.size.toInt())
-        open(item.path).use { file ->
-            var offset = 0
-            while (offset < bytes.size) {
-                val n = file.read(bytes, offset.toLong(), offset, bytes.size - offset)
-                if (n <= 0) throw IOException("Short read")
-                offset += n
-            }
-        }
-        return bytes
     }
 
     override fun close() = client.close()
@@ -270,19 +380,25 @@ private constructor(
         ): RemoteVideo {
             fun connect() = Share.connect(source, db.password(source))
             var share = connect()
-            val worker = HandlerThread("SMB video")
+            val worker = HandlerThread("Video input")
+            var opened: ShareFile? = null
+            fun release() {
+                runCatching { opened?.close() }
+                runCatching { share.close() }
+            }
             try {
-                var file = share.open(item.path)
-                val length = file.getFileInformation(FileStandardInformation::class.java).endOfFile
+                var file = share.open(item.path).also { opened = it }
+                val length = file.length
                 check(length > 0)
                 val cache =
                     ReadWindow(length, 1024 * 1024) { at, buffer, n ->
                         try {
                             file.read(buffer, at, 0, n)
                         } catch (e: Exception) {
-                            share.close()
+                            release()
                             share = connect()
-                            file = share.open(item.path)
+                            file = share.open(item.path).also { opened = it }
+                            if (file.length != length) throw IOException("File changed")
                             file.read(buffer, at, 0, n)
                         }
                     }
@@ -314,10 +430,10 @@ private constructor(
                             callback,
                             handler,
                         )
-                return RemoteVideo(fd, handler, worker) { share.close() }
+                return RemoteVideo(fd, handler, worker, ::release)
             } catch (e: Throwable) {
                 if (worker.isAlive) worker.quitSafely()
-                share.close()
+                release()
                 throw e
             }
         }
@@ -335,18 +451,29 @@ private constructor(
     }
 }
 
+internal fun subtitleCacheName(video: String, sub: String, index: Int): String {
+    require(index in 0..7 && isSidecar(video, sub))
+    val tag =
+        sub.stem()
+            .drop(video.stem().length)
+            .take(48)
+            .filter { it.isLetterOrDigit() || it in ".-_" }
+            .trim('.', '-', '_')
+    return "sub-$index" + (if (tag.isEmpty()) "" else ".$tag") + ".${sub.ext()}"
+}
+
 fun loadSubtitles(dir: File, db: LibraryDb, source: Source, item: Entry): List<File> {
     if (item.name.ext() == "iso") return emptyList()
     return Share.connect(source, db.password(source)).use { share ->
         val files =
             share
                 .list(parent(item.path))
-                .filter { !it.folder && it.size in 1..8_388_608 && isSidecar(item.name, it.name) }
+                .filter { !it.folder && it.size in 0..8_388_608 && isSidecar(item.name, it.name) }
                 .sortedBy { it.name }
                 .take(8)
         files.mapIndexedNotNull { i, sub ->
             runCatching {
-                    val out = File(dir, "sub-$i.${sub.name.ext()}")
+                    val out = File(dir, subtitleCacheName(item.name, sub.name, i))
                     out.writeBytes(share.small(sub, 8_388_608))
                     out
                 }

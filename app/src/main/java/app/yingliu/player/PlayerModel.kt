@@ -39,7 +39,36 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     var prior = Page.Home
     var initialized by mutableStateOf(false)
     var sources by mutableStateOf(emptyList<Source>())
-    var entries by mutableStateOf(emptyList<Entry>())
+    var allEntries by mutableStateOf(emptyList<Entry>())
+        private set
+
+    val tools = LibraryTools(this)
+    val entries by derivedStateOf { tools.visible(allEntries) }
+    val downloads = Downloads(this)
+    val catalog = OnlineCatalog(this)
+    val sync = WatchSync(this)
+    var castTarget by mutableStateOf<CastTarget?>(null)
+    var automaticScan by mutableStateOf(prefs.getBoolean("automaticScan", false))
+    var refreshRoots by
+        mutableStateOf(prefs.getStringSet("refreshRoots", emptySet()).orEmpty().toSet())
+        private set
+
+    var backgroundScan by mutableStateOf(false)
+        private set
+
+    private var lastScan = 0L
+    private var lastSync = 0L
+
+    fun isPrivate(e: Entry) = tools.isPrivate(e)
+
+    fun cast(e: Entry, start: Long) {
+        if (!isPrivate(e) && !e.folder) {
+            stopScan()
+            thumbJob?.cancel()
+            castTarget = CastTarget(e, start)
+        }
+    }
+
     var location by mutableStateOf<Location?>(null)
     var detailId by mutableStateOf<String?>(null)
     var playing by mutableStateOf<PlayRequest?>(null)
@@ -107,8 +136,10 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     suspend fun awaitFonts() = prepareFonts.join()
 
     init {
+        Share.initialize(app)
         viewModelScope.launch {
             reload(true)
+            downloads.restore()
             initialized = true
             withContext(Dispatchers.IO) { art.trim() }
         }
@@ -117,6 +148,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     fun saveSettings() {
         prefs
             .edit()
+            .putBoolean("automaticScan", automaticScan)
             .putBoolean("grid", grid)
             .putString("sort", sort.name)
             .putBoolean("resume", resume)
@@ -127,13 +159,13 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
             .apply()
     }
 
-    private suspend fun reload(all: Boolean = false) {
+    internal suspend fun reload(all: Boolean = false) {
         val ticket = ++rev
         val (devices, items) =
             withContext(writer) { (if (all) db.sources() else null) to db.entries() }
         if (devices != null) sources = devices
         if (ticket > lastIndex) {
-            entries = items
+            allEntries = items
             lastIndex = ticket
         }
     }
@@ -144,7 +176,11 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
             prior = page
         if (next == Page.Search) query = ""
         page = next
-        if (next == Page.Files && location == null && sources.isNotEmpty()) open(sources.first())
+        if (next == Page.Files && location == null) openFirst()
+    }
+
+    private fun openFirst() {
+        sources.firstOrNull { !tools.isLocked(it, it.root) }?.let { open(it) }
     }
 
     fun back() {
@@ -206,8 +242,19 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                 formError = e.message
                 return
             }
+        connectExtra(target, password)
+    }
+
+    fun connectExtra(target: Source, password: String) {
+        if (connecting) return
+        if (tools.isLocked(target, target.root)) {
+            formError = "请先在设置中解锁私密文件夹"
+            return
+        }
+        val old = editing
         val same =
             old != null &&
+                old.kind == target.kind &&
                 old.host == target.host &&
                 old.port == target.port &&
                 old.share == target.share &&
@@ -217,9 +264,10 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         if (
             old == null &&
                 sources.any {
-                    it.host.equals(target.host, true) &&
+                    it.kind == target.kind &&
+                        it.host.equals(target.host, target.kind != SourceKind.LOCAL) &&
                         it.port == target.port &&
-                        it.share.equals(target.share, true) &&
+                        it.share.equals(target.share, target.kind == SourceKind.SMB) &&
                         it.root == target.root &&
                         it.user == target.user &&
                         it.domain == target.domain
@@ -249,6 +297,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                                     it.list(target.root)
                                 }
                             ensureActive()
+                            Share.persistAccess(target)
                             db.save(target, pass)
                             db.index(target, target.root, files)
                             files
@@ -261,7 +310,9 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                     online = online + target.id
                     detailId = null
                     page = Page.Files
-                    location = Location(target, target.root)
+                    location =
+                        if (tools.isLocked(target, target.root)) null
+                        else Location(target, target.root)
                     error = null
                     loading = false
                     if (scanning == null)
@@ -288,18 +339,22 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         error = null
         online = online - source.id
         viewModelScope.launch {
+            downloads.removeSource(source)
+            tools.forgetSource(source.id)
+            updateRoots(refreshRoots.filterNot { it.startsWith(source.id + ":") }.toSet())
             withContext(writer) {
                 db.remove(source)
                 art.remove(source.id)
+                Share.releaseAccess(source)
             }
             reload(true)
             location = null
-            if (sources.isNotEmpty() && page == Page.Files) open(sources.first())
+            if (page == Page.Files) openFirst()
         }
     }
 
     fun open(source: Source, path: String = source.root) {
-        if (!source.allows(path)) return
+        if (!source.allows(path) || tools.isLocked(source, path)) return
         detailId = null
         page = Page.Files
         location = Location(source, path)
@@ -341,83 +396,159 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
             ?.let { open(it, if (e.folder) e.path else parent(e.path)) }
     }
 
+    private fun updateRoots(roots: Set<String>) {
+        refreshRoots = roots
+        prefs.edit().putStringSet("refreshRoots", roots).apply()
+    }
+
+    fun removeRoot(key: String) = updateRoots(refreshRoots - key)
+
     fun scan(source: Source, path: String = source.root) {
-        if (scanning != null || !source.allows(path) || source.isServerRoot(path)) return
+        if (
+            scanning != null ||
+                !source.allows(path) ||
+                source.isServerRoot(path) ||
+                tools.isLocked(source, path)
+        )
+            return
+        startScan(listOf(Location(source, path)), automatic = false)
+    }
+
+    // Called only while the app is visible. Avoid waking devices on the LAN in the background.
+    fun refreshIfDue() {
+        if (!initialized || playing != null || castTarget != null || deleting || connecting) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (sync.enabled && (lastSync == 0L || now - lastSync >= 300_000)) {
+            lastSync = now
+            sync.run()
+        }
+        if (
+            automaticScan &&
+                scanning == null &&
+                !loading &&
+                (lastScan == 0L || now - lastScan >= 900_000)
+        )
+            refreshScans()
+    }
+
+    fun refreshScans(requested: Boolean = false) {
+        val roots =
+            refreshRoots.mapNotNull { id ->
+                val source =
+                    sources.find { it.id == id.substringBefore(':') } ?: return@mapNotNull null
+                val path = id.substringAfter(':')
+                if (
+                    !source.allows(path) ||
+                        source.isServerRoot(path) ||
+                        tools.isPrivate(source, path)
+                )
+                    null
+                else Location(source, path)
+            }
+        if (scanning == null && roots.isNotEmpty())
+            startScan(roots, automatic = true, requested = requested)
+    }
+
+    private fun startScan(roots: List<Location>, automatic: Boolean, requested: Boolean = false) {
         thumbJob?.cancel()
-        scanning = "正在扫描 ${source.name}"
+        backgroundScan = automatic
+        lastScan = android.os.SystemClock.elapsedRealtime()
+        scanning = if (automatic) "正在检查片库更新" else "正在扫描"
         scanJob =
             viewModelScope.launch {
                 var count = 0
+                var changed = 0
                 var skipped = 0
                 try {
-                    val pending = ArrayDeque<String>()
-                    pending.add(path)
-                    val folders = mutableListOf<List<Entry>>()
-                    withContext(Dispatchers.IO) {
-                        Share.connect(source, db.password(source)).use { share ->
-                            while (pending.isNotEmpty()) {
-                                ensureActive()
-                                val next = pending.removeFirst()
-                                val files =
-                                    try {
-                                        share.list(next)
-                                    } catch (e: Exception) {
-                                        if (next == path) throw e
-                                        skipped++
-                                        continue
-                                    }
-                                ensureActive()
-                                db.index(source, next, files)
-                                files
-                                    .filter { it.folder }
-                                    .forEach {
-                                        if (it.path.count { c -> c == '/' } < 96)
-                                            pending.addLast(it.path)
-                                        else skipped++
-                                    }
-                                val videos = files.count { !it.folder && it.name.ext() in movieExt }
-                                if (videos > 0)
-                                    folders.add(
-                                        files.filter {
-                                            !it.folder &&
-                                                (it.name.ext() in movieExt ||
-                                                    it.name.ext() in
-                                                        setOf("jpg", "jpeg", "png", "webp", "nfo"))
+                    for ((source, path) in roots) {
+                        ensureActive()
+                        try {
+                            val pending = ArrayDeque<String>()
+                            pending.add(path)
+                            withContext(Dispatchers.IO) {
+                                Share.connect(source, db.password(source)).use { share ->
+                                    while (pending.isNotEmpty()) {
+                                        ensureActive()
+                                        val next = pending.removeFirst()
+                                        if (
+                                            tools.isLocked(source, next) ||
+                                                (automatic && tools.isPrivate(source, next))
+                                        )
+                                            continue
+                                        val files =
+                                            try {
+                                                share.list(next)
+                                            } catch (e: Exception) {
+                                                ensureActive()
+                                                if (next == path) throw e
+                                                skipped++
+                                                continue
+                                            }
+                                        ensureActive()
+                                        files
+                                            .filter { it.folder }
+                                            .forEach {
+                                                if (it.path.count { c -> c == '/' } < 96)
+                                                    pending.addLast(it.path)
+                                                else skipped++
+                                            }
+                                        val videos =
+                                            files.count { !it.folder && it.name.ext() in movieExt }
+                                        val signature = directorySignature(files)
+                                        count += videos
+                                        if (automatic && db.inspected(source.id, next, signature))
+                                            continue
+                                        db.index(source, next, files, signature)
+                                        changed++
+                                        withContext(Dispatchers.Main) {
+                                            scanning =
+                                                if (automatic) "正在更新 · $changed 个目录"
+                                                else "扫描中 · $count 个视频"
+                                            if (changed == 1 || changed % 10 == 0) reload()
                                         }
-                                    )
-                                count += videos
-                                withContext(Dispatchers.Main) { scanning = "扫描中 · $count 个视频" }
-                            }
-                        }
-                    }
-                    reload()
-                    online = online + source.id
-                    if (folders.isNotEmpty())
-                        withContext(Dispatchers.IO) {
-                            Share.connect(source, db.password(source)).use { share ->
-                                var processed = 0
-                                for ((i, files) in folders.withIndex()) {
-                                    ensureActive()
-                                    withContext(Dispatchers.Main) {
-                                        scanning = "整理封面 · ${i+1}/${folders.size}"
-                                    }
-                                    inspectFolder(share, files, refresh = true) {
-                                        processed++
-                                        if (processed == 1 || processed % 15 == 0)
-                                            withContext(Dispatchers.Main) { reload() }
+                                        if (videos > 0) {
+                                            inspectFolder(
+                                                share,
+                                                files,
+                                                refresh = true,
+                                                incremental = automatic,
+                                            ) {}
+                                        }
+                                        ensureActive()
+                                        db.markInspected(source, next, signature)
                                     }
                                 }
                             }
+                            online = online + source.id
+                            if (!automatic && !tools.isPrivate(source, path)) {
+                                updateRoots(addScanRoot(refreshRoots, source.id, path))
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (!automatic) throw e
+                            skipped++
                         }
+                    }
                     reload()
+                    if (catalog.automatic && catalog.configured) {
+                        catalog.fillMissing(roots)
+                    }
                     withContext(Dispatchers.IO) { art.trim() }
-                    notice = "已索引 $count 个视频" + if (skipped > 0) "，跳过 $skipped 个不可读目录" else ""
+                    if (requested && changed == 0 && skipped == 0) {
+                        notice = "片库已是最新"
+                    } else if (!automatic || changed > 0 || skipped > 0) {
+                        notice =
+                            (if (automatic) "已更新 $changed 个目录" else "已索引 $count 个视频") +
+                                if (skipped > 0) "，跳过 $skipped 个不可读目录" else ""
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     notice = errorText(e)
                 } finally {
                     scanning = null
+                    backgroundScan = false
                     if (!isActive) viewModelScope.launch { reload() }
                 }
             }
@@ -434,6 +565,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         share: Share,
         files: List<Entry>,
         refresh: Boolean,
+        incremental: Boolean = false,
         updated: suspend () -> Unit,
     ) {
         val siblings = files.filterNot { it.folder }.associateBy { it.name.lowercase() }
@@ -442,9 +574,13 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
             currentCoroutineContext().ensureActive()
             val item = db.video(video.source, video.path) ?: continue
             if (!refresh && !needsImage(item)) continue
-            val result = art.inspect(share, item, siblings, videos.size == 1)
+            val sidecars = item.artFiles(siblings, videos.size == 1)
+            val stamp = sidecars.signature(item)
+            if (incremental && !needsImage(item) && db.inspected(item.source, item.path, stamp))
+                continue
+            val result = art.inspect(share, item, sidecars)
             currentCoroutineContext().ensureActive()
-            db.metadata(result)
+            db.metadata(result, stamp)
             updated()
         }
     }
@@ -477,7 +613,8 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     fun requestDeletion(e: Entry) {
         if (pendingDeletion != null || playing != null || detailId != e.key) return
         val source = sources.firstOrNull { it.id == e.source } ?: return
-        if (source.canDelete(e)) pendingDeletion = VideoDeletion(source, e)
+        if (!tools.isLocked(source, e.path) && source.canDelete(e))
+            pendingDeletion = VideoDeletion(source, e)
     }
 
     fun cancelDeletion() {
@@ -486,7 +623,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
 
     fun confirmDeletion() {
         val (source, video) = pendingDeletion ?: return
-        if (deleting || playing != null) return
+        if (deleting || playing != null || tools.isLocked(source, video.path)) return
         deleting = true
         viewModelScope.launch {
             var removed = false
@@ -496,16 +633,18 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                 loading = false
                 thumbJob?.cancelAndJoin()
                 scanJob?.cancelAndJoin()
-                withContext(Dispatchers.IO) {
-                    Share.connect(source, db.password(source)).use { share ->
-                        ensureActive()
-                        share.deleteVideo(video)
-                        removed = true
-                        withContext(NonCancellable + writer) {
-                            db.deleteVideo(source, video).forEach { art.remove(it) }
+                val deleted =
+                    withContext(Dispatchers.IO) {
+                        Share.connect(source, db.password(source)).use { share ->
+                            ensureActive()
+                            share.deleteVideo(video)
+                            removed = true
+                            withContext(NonCancellable + writer) {
+                                db.deleteVideo(source, video).onEach { art.remove(it) }
+                            }
                         }
                     }
-                }
+                deleted.forEach { tools.forgetVideo(it) }
                 detailId = null
                 reload()
                 notice = "已删除服务器上的视频原文件"
@@ -529,6 +668,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(writer) { db.favorite(e) }
             reload()
+            sync.schedule()
         }
     }
 
@@ -537,21 +677,19 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         val source = sources.firstOrNull { it.id == e.source } ?: return
         thumbJob?.cancel()
         stopScan()
+        if (tools.isLocked(source, e.path)) return
+        val videoList =
+            if (isPrivate(e)) entries.filter(::isPrivate) else tools.publicEntries(entries)
         val queue =
-            entries
-                .filter {
-                    !it.folder &&
-                        it.source == e.source &&
-                        parent(it.path) == parent(e.path) &&
-                        !it.hidden
-                }
-                .ordered(sort)
+            (tools.queueFor(e) ?: playbackQueue(e, videoList, sort)).takeIf { videos ->
+                videos.any { it.key == e.key && it.matchesRemote(e.size, e.modified) }
+            } ?: listOf(e)
         val start = if (resume && !fromStart && !e.completed) e.progress else 0
         playing = PlayRequest(e, source, queue, start)
     }
 
     fun remember(item: Entry, time: Long, length: Long) {
-        if (time <= 0 && length <= 0) return
+        if (isPrivate(item) || (time <= 0 && length <= 0)) return
         viewModelScope.launch {
             withContext(writer) { db.remember(item, time.coerceAtLeast(0), length) }
             if (playing?.item?.key != item.key) reload()
@@ -562,11 +700,14 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(writer) { db.clearHistory() }
             reload()
+            sync.schedule()
         }
     }
 
     fun exitPlayer() {
         playing = null
+        tools.endPlaylist()
+        sync.schedule()
         // A suspended player has already saved and closed in ON_STOP.
         viewModelScope.launch { reload() }
     }

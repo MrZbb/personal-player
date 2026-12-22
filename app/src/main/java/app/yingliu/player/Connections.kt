@@ -53,6 +53,10 @@ fun Confirm(
 @Composable
 fun SourceDialog(m: PlayerModel) {
     val old = m.editing
+    if (old != null && old.kind != SourceKind.SMB) {
+        ManageSource(m, old)
+        return
+    }
     val device = m.suggestedDevice
     var name by remember { mutableStateOf(old?.name ?: device?.name.orEmpty()) }
     var address by remember {
@@ -153,7 +157,7 @@ fun SourceDialog(m: PlayerModel) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(I.Dns, null, tint = Mint)
                 Label(
-                    if (old == null) "添加 SMB 服务器" else "管理服务器",
+                    if (m.pickingDevice) "添加视频来源" else if (old == null) "添加 SMB 服务器" else "管理服务器",
                     21,
                     bold = true,
                     modifier = Modifier.padding(start = 10.dp).weight(1f),
@@ -290,7 +294,7 @@ fun SourceDialog(m: PlayerModel) {
         }
     }
     if (remove && old != null)
-        Confirm("移除连接？", "会清除此连接的本地索引、收藏、播放记录和密码。服务器上的文件会保留。", "移除", { remove = false }) {
+        Confirm("移除连接？", "会清除此连接的离线下载、索引、收藏、播放记录和密码。服务器上的文件会保留。", "移除", { remove = false }) {
             m.dismissForm()
             m.remove(old)
         }
@@ -337,7 +341,7 @@ fun SettingsPage(m: PlayerModel) {
         Label("播放", 15, Mint, true)
         Column(Modifier.clip(Round).background(Panel)) {
             toggle("记住播放位置", "再次打开时接着上次的位置播放", m.resume) { m.resume = it }
-            toggle("自动播放下一集", "按当前排序连播同一目录下的视频", m.auto) { m.auto = it }
+            toggle("自动播放下一集", "剧集按季、集排序，其他视频按当前目录顺序播放", m.auto) { m.auto = it }
             toggle("硬件解码", "优先使用设备解码。遇到黑屏或花屏可关闭后重试", m.hw) { m.hw = it }
             toggle("长按倍速", "播放时长按画面临时切换到 2 倍速", m.times) { m.times = it }
             Row(
@@ -351,31 +355,37 @@ fun SettingsPage(m: PlayerModel) {
                 }
             }
         }
+        LibrarySettings(m)
+        FeatureSettings(m)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Label("服务器", 15, Mint, true, Modifier.weight(1f))
+            Label("视频来源", 15, Mint, true, Modifier.weight(1f))
             Tool(I.Add, "添加服务器", Mint) { m.showForm() }
         }
-        m.sources.forEach { source ->
-            Row(
-                Modifier.fillMaxWidth()
-                    .clip(Round)
-                    .background(Panel)
-                    .clickable { m.showForm(source) }
-                    .padding(18.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(I.Dns, null, tint = Dim)
-                Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
-                    Label(source.name, 17, bold = true)
-                    Label(
-                        "${source.endpoint()}  ·  ${source.share.ifEmpty { "所有共享" }}  ·  ${source.user.ifBlank { "访客" }}",
-                        14,
-                        Dim,
-                    )
+        m.sources
+            .filterNot { m.tools.isLocked(it, it.root) }
+            .forEach { source ->
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clip(Round)
+                        .background(Panel)
+                        .clickable { m.showForm(source) }
+                        .padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(I.Dns, null, tint = Dim)
+                    Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+                        Label(source.name, 17, bold = true)
+                        Label(
+                            if (source.kind == SourceKind.LOCAL) source.kind.label
+                            else
+                                "${source.kind.label}  ·  ${source.endpoint()}  ·  ${source.share.ifEmpty { "根目录" }}  ·  ${source.user.ifBlank { "访客" }}",
+                            14,
+                            Dim,
+                        )
+                    }
+                    Icon(I.ChevronRight, "管理", tint = Dim)
                 }
-                Icon(I.ChevronRight, "管理", tint = Dim)
             }
-        }
         Label("本地记录", 15, Mint, true)
         TextButton(onClick = { clear = true }) { Label("清空播放记录", 16, Heart) }
         Label(
@@ -387,7 +397,14 @@ fun SettingsPage(m: PlayerModel) {
         Label("双击暂停或播放，横滑快进快退，左侧上下调亮度，右侧上下调音量。", 14, Dim, lines = 3)
     }
     if (clear)
-        Confirm("清空播放记录？", "所有视频的续播位置将一并清空，收藏会保留。", "清空", { clear = false }) { m.clearHistory() }
+        Confirm(
+            "清空播放记录？",
+            "所有视频的续播位置将一并清空，收藏会保留。" + if (m.sync.enabled) "清空操作也会同步到其他设备。" else "",
+            "清空",
+            { clear = false },
+        ) {
+            m.clearHistory()
+        }
 }
 
 @Composable

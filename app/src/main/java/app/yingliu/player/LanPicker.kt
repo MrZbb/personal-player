@@ -101,6 +101,7 @@ fun LanSidebar(m: PlayerModel, close: () -> Unit) {
 @Composable
 fun ColumnScope.LanPicker(m: PlayerModel, manual: () -> Unit, choose: (LanDevice) -> Unit) {
     val state = m.lan
+    ExtraSourceOptions(m)
     LanHeader(m)
     Column(
         Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
@@ -155,7 +156,7 @@ fun AddFirstServer(m: PlayerModel) {
         Column(
             Modifier.widthIn(max = 570.dp).fillMaxWidth().background(Rail, Round).padding(22.dp)
         ) {
-            Label("添加 SMB 服务器", 22, bold = true)
+            Label("添加视频来源", 22, bold = true)
             LanPicker(m, manual = { m.showForm(manual = true) }) { m.showForm(device = it) }
         }
     }

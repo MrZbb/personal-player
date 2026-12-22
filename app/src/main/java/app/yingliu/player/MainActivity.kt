@@ -34,11 +34,31 @@ import androidx.compose.ui.unit.*
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.repeatOnLifecycle
 import java.io.File
 import kotlinx.coroutines.*
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<PlayerModel>()
+
+    var inPip by mutableStateOf(false)
+        private set
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: android.content.res.Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) {
+            model.tools.lock()
+            if (model.backgroundScan) model.stopScan()
+        }
+        super.onStop()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -60,7 +80,9 @@ class MainActivity : ComponentActivity() {
                         outline = Color(0xff424952),
                     )
             ) {
-                PlayerApp(model)
+                if (inPip && model.playing == null)
+                    Box(Modifier.fillMaxSize().background(Color.Black))
+                else PlayerApp(model)
             }
         }
     }
@@ -252,6 +274,16 @@ fun Empty(
 private fun PlayerApp(m: PlayerModel) {
     BackHandler(m.playing == null && (m.page != Page.Home || m.detailId != null)) { m.back() }
     val holder = rememberSaveableStateHolder()
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    LaunchedEffect(owner, m.initialized, m.automaticScan, m.sync.enabled) {
+        if (m.initialized)
+            owner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                while (isActive) {
+                    m.refreshIfDue()
+                    delay(30_000L)
+                }
+            }
+    }
     BoxWithConstraints(Modifier.fillMaxSize().background(Night)) {
         val narrow = maxWidth < 700.dp
         CompositionLocalProvider(LocalCompact provides narrow) {
@@ -309,10 +341,14 @@ private fun PlayerApp(m: PlayerModel) {
                         }
                     }
                     if (m.addDialog) SourceDialog(m)
-                    m.pendingDeletion?.let { DeleteVideoDialog(m, it) }
+                    m.pendingDeletion
+                        ?.takeUnless { m.tools.isLocked(it.source, it.video.path) }
+                        ?.let { DeleteVideoDialog(m, it) }
                 }
             }
-            m.playing?.let { request -> key(request.token) { Watch(m, request) } }
+            m.playing?.let { request -> Watch(m, request) }
+            LibraryDialogs(m)
+            FeatureDialogs(m)
         }
     }
 }

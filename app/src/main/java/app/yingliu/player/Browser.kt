@@ -60,55 +60,66 @@ private fun Sources(m: PlayerModel, close: () -> Unit) {
             Modifier.height(72.dp).padding(start = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Label("服务器", 16, Dim, true, Modifier.weight(1f))
-            Tool(I.Add, "添加服务器", Mint) {
+            Label("媒体来源", 16, Dim, true, Modifier.weight(1f))
+            Tool(I.Add, "添加来源", Mint) {
                 close()
                 m.showForm()
             }
         }
-        m.sources.forEach { s ->
-            val on = active?.source?.id == s.id
-            Row(
-                Modifier.fillMaxWidth()
-                    .clip(Round)
-                    .background(if (on) Mint.copy(.1f) else Color.Transparent)
-                    .clickable {
-                        close()
-                        m.open(s)
-                    }
-                    .padding(start = 10.dp, top = 10.dp, bottom = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(I.Dns, null, Modifier.size(22.dp), tint = if (on) Mint else Dim)
-                Column(Modifier.weight(1f).padding(start = 9.dp)) {
-                    Label(s.name, 15, if (on) Mint else Paper, true)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (m.online.contains(s.id))
-                            Box(
-                                Modifier.padding(end = 5.dp)
-                                    .size(6.dp)
-                                    .background(Mint, CircleShape)
+        m.sources
+            .filterNot { m.tools.isLocked(it, it.root) }
+            .forEach { s ->
+                val on = active?.source?.id == s.id
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clip(Round)
+                        .background(if (on) Mint.copy(.1f) else Color.Transparent)
+                        .clickable {
+                            close()
+                            m.open(s)
+                        }
+                        .padding(start = 10.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        if (s.kind == SourceKind.LOCAL) I.Usb else I.Dns,
+                        null,
+                        Modifier.size(22.dp),
+                        tint = if (on) Mint else Dim,
+                    )
+                    Column(Modifier.weight(1f).padding(start = 9.dp)) {
+                        Label(s.name, 15, if (on) Mint else Paper, true)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (m.online.contains(s.id))
+                                Box(
+                                    Modifier.padding(end = 5.dp)
+                                        .size(6.dp)
+                                        .background(Mint, CircleShape)
+                                )
+                            Label(
+                                if (s.kind != SourceKind.SMB) s.kind.label
+                                else if (
+                                    s.name == s.host || m.sources.count { it.host == s.host } > 1
+                                )
+                                    s.user.ifEmpty { "访客" } +
+                                        if (s.port == 445) "" else " · ${s.port}"
+                                else s.endpoint(),
+                                12,
+                                Dim,
                             )
-                        Label(
-                            if (s.name == s.host || m.sources.count { it.host == s.host } > 1)
-                                s.user.ifEmpty { "访客" } + if (s.port == 445) "" else " · ${s.port}"
-                            else s.endpoint(),
-                            12,
-                            Dim,
-                        )
+                        }
                     }
-                }
-                Tool(I.MoreVert, "管理服务器", Dim, edge = 32, glyph = 20) {
-                    close()
-                    m.showForm(s)
+                    Tool(I.MoreVert, "管理来源", Dim, edge = 32, glyph = 20) {
+                        close()
+                        m.showForm(s)
+                    }
                 }
             }
-        }
         HorizontalDivider(Modifier.padding(vertical = 20.dp), color = Line)
         LanSidebar(m, close)
         HorizontalDivider(Modifier.padding(vertical = 20.dp), color = Line)
         Label("常用文件夹", 15, Dim, true, Modifier.padding(start = 9.dp, bottom = 12.dp))
-        val folders = m.entries.filter { it.folder && it.favorite }
+        val folders = m.tools.publicLibrary.filter { it.folder && it.favorite }
         if (folders.isEmpty())
             Label("点文件夹详情中的爱心\n即可添加", 13, Dim, modifier = Modifier.padding(9.dp), lines = 3)
         folders.forEachIndexed { i, e ->
@@ -141,8 +152,14 @@ fun FilesPage(m: PlayerModel) {
         return
     }
     val loc = m.location
-    if (loc == null) {
-        LaunchedEffect(m.sources) { m.open(m.sources.first()) }
+    if (loc == null || m.tools.isLocked(loc.source, loc.path)) {
+        val first = m.sources.firstOrNull { !m.tools.isLocked(it, it.root) }
+        if (first != null) LaunchedEffect(first) { m.open(first) }
+        else
+            Empty(I.Lock, "来源已上锁", "验证身份后可查看私密文件夹") {
+                Primary("解锁", I.LockOpen) { m.tools.requestUnlock() }
+                TextButton(onClick = { m.showForm() }) { Label("添加来源", 15, Mint) }
+            }
         return
     }
     val s = loc.source
@@ -166,7 +183,7 @@ fun FilesPage(m: PlayerModel) {
                 Modifier.fillMaxWidth().height(if (small) 62.dp else 72.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (small) Tool(I.Menu, "服务器列表") { drawer = true }
+                if (small) Tool(I.Menu, "来源列表") { drawer = true }
                 if (dir != s.root) Tool(Icons.AutoMirrored.Rounded.ArrowBack, "上一级") { m.back() }
                 val scroll = rememberScrollState()
                 LaunchedEffect(dir, scroll.maxValue) { scroll.scrollTo(scroll.maxValue) }
@@ -176,7 +193,8 @@ fun FilesPage(m: PlayerModel) {
                 ) {
                     val chain = dir.removePrefix(s.root).split('/').filter { it.isNotEmpty() }
                     Label(
-                        s.root.substringAfterLast('/').ifEmpty { s.share }.ifEmpty { "共享文件夹" },
+                        if (s.kind != SourceKind.SMB) s.name
+                        else s.root.substringAfterLast('/').ifEmpty { s.share }.ifEmpty { "共享文件夹" },
                         19,
                         if (chain.isEmpty()) Paper else Dim,
                         true,
@@ -221,6 +239,19 @@ fun FilesPage(m: PlayerModel) {
                     modifier = Modifier.weight(1f),
                 )
                 if (small) Tool(I.Search, "搜索") { m.nav(Page.Search) }
+                if (m.tools.rules.isNotEmpty()) {
+                    if (m.tools.unlocked) Tool(I.LockOpen, "立即上锁", Mint) { m.tools.lock() }
+                    else Tool(I.Lock, "解锁私密文件夹", Dim) { m.tools.requestUnlock() }
+                }
+                if (!choosingShare) {
+                    var show by remember(s.id, dir) { mutableStateOf(false) }
+                    Box {
+                        Tool(I.MoreVert, "当前目录", Dim, edge = 38) { show = true }
+                        DropdownMenu(show, { show = false }, containerColor = Panel) {
+                            ProtectFolder(m, s, dir) { show = false }
+                        }
+                    }
+                }
                 if (m.scanning != null)
                     TextButton(onClick = m::stopScan) { Label("停止扫描", 15, Mint) }
                 else if (!choosingShare)
@@ -290,7 +321,7 @@ fun VideoList(m: PlayerModel, entries: List<Entry>, file: Boolean = false) {
                             )
                     }
                 Column(Modifier.weight(1f).padding(horizontal = 13.dp)) {
-                    Label(if (file) e.name else e.display, 16, bold = true)
+                    Label(if (file) e.name else e.shortTitle(), 16, bold = true)
                     val status =
                         when {
                             e.hidden -> "文件已移走"
@@ -323,26 +354,28 @@ fun VideoList(m: PlayerModel, entries: List<Entry>, file: Boolean = false) {
 fun LibraryPage(m: PlayerModel) {
     val page = m.page
     val small = LocalCompact.current
+    val library = m.tools.publicLibrary
     val results =
-        remember(m.entries, page, m.category, m.sort, m.query) {
+        remember(library, page, m.category, m.sort, m.query) {
             val query = m.query.trim()
             when (page) {
                 Page.History ->
-                    m.entries
+                    library
                         .filter { !it.folder && it.watched > 0 }
                         .sortedByDescending { it.watched }
-                Page.Favorites -> m.entries.filter { it.favorite }.ordered(m.sort)
+                Page.Favorites -> library.filter { it.favorite }.ordered(m.sort)
                 Page.Search ->
-                    m.entries
+                    library
                         .filter {
                             !it.hidden &&
                                 (it.name.contains(query, true) ||
                                     it.title.contains(query, true) ||
+                                    it.episodeInfo()?.title?.contains(query, true) == true ||
                                     it.path.contains(query, true))
                         }
                         .ordered(m.sort)
                 else ->
-                    m.entries
+                    library
                         .filter {
                             !it.folder &&
                                 !it.hidden &&
@@ -350,6 +383,13 @@ fun LibraryPage(m: PlayerModel) {
                         }
                         .ordered(m.sort)
             }
+        }
+    val groups =
+        remember(results, page) { if (page == Page.Library) groupSeries(results) else emptyMap() }
+    val cards =
+        remember(results, groups) {
+            if (groups.isEmpty()) results
+            else results.distinctBy { it.episodeInfo()?.groupKey ?: it.key }
         }
     Column(Modifier.fillMaxSize().padding(horizontal = Gap)) {
         Row(
@@ -380,7 +420,10 @@ fun LibraryPage(m: PlayerModel) {
                     Segments(listOf("全部", "电影", "剧集"), m.category) { m.category = it }
                 }
                 Spacer(Modifier.weight(1f))
-                if (page == Page.Library || page == Page.Favorites) OrderMenu(m)
+                if (page == Page.Library || page == Page.Favorites) {
+                    Tool(Icons.AutoMirrored.Rounded.PlaylistAdd, "我的片单") { m.tools.managing = true }
+                    OrderMenu(m)
+                }
                 Tool(I.Search, "搜索") { m.nav(Page.Search) }
                 if (page == Page.Library) Tool(I.History, "播放记录") { m.nav(Page.History) }
             }
@@ -403,7 +446,7 @@ fun LibraryPage(m: PlayerModel) {
                     heading,
                     if (page == Page.Favorites) "在文件详情页点爱心，收藏视频或文件夹" else "在文件页打开视频目录，或点「扫描入库」添加子目录",
                 ) {
-                    Primary(if (m.sources.isEmpty()) "添加服务器" else "浏览文件", I.FolderOpen) {
+                    Primary(if (m.sources.isEmpty()) "添加来源" else "浏览文件", I.FolderOpen) {
                         if (m.sources.isEmpty()) m.showForm() else m.nav(Page.Files)
                     }
                 }
@@ -417,7 +460,10 @@ fun LibraryPage(m: PlayerModel) {
                         horizontalArrangement = Arrangement.spacedBy(15.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
-                        items(results, key = { it.key }) { e -> Clip(e, m, poster = true) }
+                        items(cards, key = { it.episodeInfo()?.groupKey ?: it.key }) { e ->
+                            val group = e.episodeInfo()?.let { groups[it.groupKey] }
+                            if (group == null) Clip(e, m, poster = true) else SeriesPoster(m, group)
+                        }
                     }
                 }
         }
@@ -451,7 +497,12 @@ fun DeleteVideoDialog(m: PlayerModel, target: VideoDeletion) {
                     modifier = Modifier.fillMaxWidth().background(Night, Round).padding(12.dp),
                     lines = Int.MAX_VALUE,
                 )
-                Label("只删除这个视频，保留字幕、海报和其他文件。收藏和播放记录将一并清除。", 15, Dim, lines = Int.MAX_VALUE)
+                Label(
+                    "只删除这个视频，保留字幕、海报、已下载的离线副本和其他文件。本机收藏和播放记录将一并清除。",
+                    15,
+                    Dim,
+                    lines = Int.MAX_VALUE,
+                )
                 Label("服务器上的原文件可能无法恢复。", 15, Heart, true, lines = Int.MAX_VALUE)
             }
         },
@@ -474,9 +525,26 @@ fun Details(m: PlayerModel, e: Entry) {
     val small = LocalCompact.current
     val source = m.sources.find { it.id == e.source } ?: return
     val resume = m.resume && !e.completed && e.progress > 0
+    val isPrivate = m.isPrivate(e)
+    val episode = e.episodeInfo()
+    val group =
+        remember(episode?.groupKey, m.entries, isPrivate) {
+            if (episode == null) null
+            else
+                m.entries
+                    .filter {
+                        !it.hidden &&
+                            it.episodeInfo()?.groupKey == episode.groupKey &&
+                            m.isPrivate(it) == isPrivate
+                    }
+                    .takeIf { it.isNotEmpty() }
+                    ?.let(::Series)
+        }
     @Composable
     fun info() {
-        Label(e.display, if (small) 25 else 32, bold = true, lines = 3)
+        Label(e.showTitle(group), if (small) 25 else 32, bold = true, lines = 3)
+        if (episode != null)
+            Label(e.episodeLabel(group), 17, Mint, true, Modifier.padding(top = 7.dp), lines = 2)
         val specs =
             listOfNotNull(
                     e.resolution,
@@ -507,6 +575,12 @@ fun Details(m: PlayerModel, e: Entry) {
             else Primary(if (resume) "继续播放" else "播放") { m.play(e) }
             HeartButton(e, m, Line)
             if (resume) Tool(I.Replay, "从头播放", bg = Line) { m.play(e, true) }
+        }
+        if (e.folder) ProtectFolder(m, source, e.path)
+        else {
+            if (group != null) EpisodePicker(m, group, e)
+            if (!isPrivate) PlaylistButton(m, e)
+            VideoActions(m, e)
         }
         if (e.description.isNotEmpty())
             Label(e.description, 16, Paper, modifier = Modifier.padding(top = 20.dp), lines = 60)
@@ -542,22 +616,33 @@ fun Details(m: PlayerModel, e: Entry) {
         }
     }
     Column(
-        Modifier.fillMaxSize().background(Night).verticalScroll(rememberScrollState()).padding(Gap)
+        Modifier.fillMaxSize()
+            .background(Night)
+            .clickable(interactionSource = null, indication = null) {}
+            .verticalScroll(rememberScrollState())
+            .padding(Gap)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Tool(Icons.AutoMirrored.Rounded.ArrowBack, "返回") { m.detailId = null }
-            Label(if (e.folder) "文件夹详情" else "影片详情", 20, bold = true)
+            Label(
+                if (e.folder) "文件夹详情" else if (episode != null) "剧集详情" else "影片详情",
+                20,
+                bold = true,
+            )
         }
         Spacer(Modifier.height(24.dp))
         if (small || e.folder) {
             if (!e.folder)
-                Poster(e, modifier = Modifier.fillMaxWidth().aspectRatio(1.82f).clip(Round))
+                Poster(
+                    e.withCover(group),
+                    modifier = Modifier.fillMaxWidth().aspectRatio(1.82f).clip(Round),
+                )
             Spacer(Modifier.height(20.dp))
             info()
         } else
             Row(horizontalArrangement = Arrangement.spacedBy(30.dp)) {
                 Poster(
-                    e,
+                    e.withCover(group),
                     true,
                     Modifier.fillMaxWidth(.32f)
                         .widthIn(max = 265.dp)
