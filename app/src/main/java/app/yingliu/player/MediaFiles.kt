@@ -123,6 +123,19 @@ data class DownloadState(
     val message: String = "已暂停",
 )
 
+// Keep the return to the caller's dispatcher inside the cancellation shield too.
+// Otherwise a pause can discard the disk snapshot before the UI and job map are updated.
+internal suspend fun finishDownload(
+    error: String?,
+    snapshot: () -> DownloadState,
+    publish: (DownloadState) -> Unit,
+) {
+    withContext(NonCancellable) {
+        val state = withContext(Dispatchers.IO) { snapshot() }
+        publish(if (error == null) state else state.copy(message = error))
+    }
+}
+
 class Downloads(private val m: PlayerModel) {
     private val app = m.getApplication<android.app.Application>()
     private val slots = Semaphore(2)
@@ -227,9 +240,10 @@ class Downloads(private val m: PlayerModel) {
                             else -> "下载中断，点继续重试"
                         }
                 } finally {
-                    val state = withContext(NonCancellable + Dispatchers.IO) { snapshot(e) }
-                    items[e.key] = if (error != null) state.copy(message = error) else state
-                    jobs.remove(e.key)
+                    finishDownload(error, { snapshot(e) }) { state ->
+                        items[e.key] = state
+                        jobs.remove(e.key)
+                    }
                 }
             }
     }

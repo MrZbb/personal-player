@@ -2,6 +2,10 @@ package app.yingliu.player
 
 import java.io.File
 import java.io.IOException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -65,6 +69,28 @@ class MediaFilesTest {
         } finally {
             part.delete()
         }
+    }
+
+    @Test
+    fun pausePublishesDiskProgressOnTheOriginalThreadBeforeJoin() = runBlocking {
+        val owner = Thread.currentThread()
+        val item = Entry("dav", "Video4K.mp4", size = 37_944_498)
+        var state = DownloadState(item, bytes = 6_815_744, running = true, message = "下载中")
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                finishDownload(null, { DownloadState(item, bytes = 7_864_320) }) {
+                    assertSame(owner, Thread.currentThread())
+                    state = it
+                }
+            }
+        }
+        job.cancelAndJoin()
+        assertFalse(state.running)
+        assertFalse(state.ready)
+        assertEquals("已暂停", state.message)
+        assertEquals(7_864_320L, state.bytes)
     }
 
     @Test

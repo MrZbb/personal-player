@@ -332,8 +332,11 @@ fun VideoList(m: PlayerModel, entries: List<Entry>, file: Boolean = false) {
                             else -> e.resolution
                         }
                     val extra =
-                        if (file) format.format(Date(e.modified))
-                        else m.sources.find { it.id == e.source }?.name
+                        when {
+                            !file -> m.sources.find { it.id == e.source }?.name
+                            e.modified > 0 -> format.format(Date(e.modified))
+                            else -> null
+                        }
                     Label(
                         listOfNotNull(status, if (!e.folder) sizeText(e.size) else null, extra)
                             .joinToString("   ·   "),

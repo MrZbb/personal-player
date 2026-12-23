@@ -93,6 +93,7 @@ internal class Playback(
     private var video: VideoHandle? = null
     private var active = false
     private var hasStarted = false
+    private var restoreSpeedFrom = req.start.takeIf { prefs.speed != 1f && m.hw }
     private var pauseRequested = false
     private val current
         get() = !closed && !finished && m.playing?.token == req.token
@@ -452,7 +453,7 @@ internal class Playback(
             MediaPlayer.Event.Playing -> {
                 if (!hasStarted) {
                     hasStarted = true
-                    if (rate != 1f) player?.rate = rate
+                    if (restoreSpeedFrom == null && rate != 1f) player?.rate = rate
                     trackRevision++
                 }
                 playing = true
@@ -474,6 +475,12 @@ internal class Playback(
             MediaPlayer.Event.TimeChanged ->
                 if (e.timeChanged >= 0) {
                     time = e.timeChanged
+                    // Changing rate on Playing can stall MediaCodec during the initial seek.
+                    val start = restoreSpeedFrom
+                    if (start != null && playing && !buffering && !boosting && time - start >= 500) {
+                        restoreSpeedFrom = null
+                        player?.rate = rate
+                    }
                     checkSkips()
                 }
             MediaPlayer.Event.LengthChanged -> if (e.lengthChanged > 0) length = e.lengthChanged
@@ -550,10 +557,16 @@ internal class Playback(
         introChecked = true
         if (prefs.skip.outro > 0 && ms >= length - prefs.skip.outro * 1000L) cancelCredits()
         time = ms.coerceIn(0L, (length - 1).coerceAtLeast(0))
+        if (restoreSpeedFrom != null) {
+            // Replace an in-flight initial seek. A paused player must stay paused.
+            if (playing && !pauseRequested) return retry()
+            restoreSpeedFrom = time
+        }
         player?.setTime(time, false)
     }
 
     fun speed(value: Float) {
+        restoreSpeedFrom = null
         rememberSettings(prefs.copy(speed = value))
         player?.rate = value
     }
