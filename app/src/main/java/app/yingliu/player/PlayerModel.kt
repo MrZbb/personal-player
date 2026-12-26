@@ -28,6 +28,7 @@ data class PlayRequest(
     val queue: List<Entry>,
     val start: Long,
     val token: String = UUID.randomUUID().toString(),
+    val startPaused: Boolean = false,
 )
 
 class PlayerModel(app: Application) : AndroidViewModel(app) {
@@ -46,6 +47,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     val entries by derivedStateOf { tools.visible(allEntries) }
     val downloads = Downloads(this)
     val catalog = OnlineCatalog(this)
+    val onlineSubs = OnlineSubtitles(this)
     val sync = WatchSync(this)
     var castTarget by mutableStateOf<CastTarget?>(null)
     var automaticScan by mutableStateOf(prefs.getBoolean("automaticScan", false))
@@ -65,7 +67,8 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         if (!isPrivate(e) && !e.folder) {
             stopScan()
             thumbJob?.cancel()
-            castTarget = CastTarget(e, start)
+            val queue = queueForVideo(e)
+            castTarget = CastTarget(e, start, queue)
         }
     }
 
@@ -105,8 +108,21 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         )
     var resume by mutableStateOf(prefs.getBoolean("resume", true))
     var auto by mutableStateOf(prefs.getBoolean("auto", true))
+    var playMode by
+        mutableStateOf(
+            PlayMode.fromId(prefs.getString("playMode", null), prefs.getBoolean("auto", true))
+        )
     var hw by mutableStateOf(prefs.getBoolean("hw", true))
     var times by mutableStateOf(prefs.getBoolean("times", true))
+    var boostRate by mutableFloatStateOf(prefs.getFloat("boostRate", 2f).coerceIn(2f, 5f))
+    var volumeBoost by mutableStateOf(prefs.getBoolean("volumeBoost", true))
+    var seekSeconds by mutableIntStateOf(prefs.getInt("seekSeconds", 10).takeIf { it in seekSteps } ?: 10)
+    var doubleTapSeek by mutableStateOf(prefs.getBoolean("doubleTapSeek", false))
+    var backgroundAudio by mutableStateOf(prefs.getBoolean("backgroundAudio", false))
+    var autoPip by mutableStateOf(prefs.getBoolean("autoPip", false))
+    var bufferPreset by mutableStateOf(BufferPreset.fromId(prefs.getInt("bufferPreset", BufferPreset.SMOOTH.id)))
+    var preferredSubLang by mutableStateOf(prefs.getString("preferredSubLang", "zh").orEmpty())
+    var preferredAudioLang by mutableStateOf(prefs.getString("preferredAudioLang", "").orEmpty())
     var subSize by mutableIntStateOf(prefs.getInt("subSize", 1))
     var category by mutableIntStateOf(0)
     var query by mutableStateOf("")
@@ -146,6 +162,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun saveSettings() {
+        auto = playMode != PlayMode.PAUSE
         prefs
             .edit()
             .putBoolean("automaticScan", automaticScan)
@@ -153,8 +170,18 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
             .putString("sort", sort.name)
             .putBoolean("resume", resume)
             .putBoolean("auto", auto)
+            .putString("playMode", playMode.id)
             .putBoolean("hw", hw)
             .putBoolean("times", times)
+            .putFloat("boostRate", boostRate)
+            .putBoolean("volumeBoost", volumeBoost)
+            .putInt("seekSeconds", seekSeconds)
+            .putBoolean("doubleTapSeek", doubleTapSeek)
+            .putBoolean("backgroundAudio", backgroundAudio)
+            .putBoolean("autoPip", autoPip)
+            .putInt("bufferPreset", bufferPreset.id)
+            .putString("preferredSubLang", preferredSubLang)
+            .putString("preferredAudioLang", preferredAudioLang)
             .putInt("subSize", subSize)
             .apply()
     }
@@ -672,18 +699,21 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun queueForVideo(e: Entry): List<Entry> {
+        val videoList =
+            if (isPrivate(e)) entries.filter(::isPrivate) else tools.publicEntries(entries)
+        return (tools.queueFor(e) ?: playbackQueue(e, videoList, sort)).takeIf { videos ->
+            videos.any { it.key == e.key && it.matchesRemote(e.size, e.modified) }
+        } ?: listOf(e)
+    }
+
     fun play(e: Entry, fromStart: Boolean = false) {
         if (pendingDeletion != null) return
         val source = sources.firstOrNull { it.id == e.source } ?: return
         thumbJob?.cancel()
         stopScan()
         if (tools.isLocked(source, e.path)) return
-        val videoList =
-            if (isPrivate(e)) entries.filter(::isPrivate) else tools.publicEntries(entries)
-        val queue =
-            (tools.queueFor(e) ?: playbackQueue(e, videoList, sort)).takeIf { videos ->
-                videos.any { it.key == e.key && it.matchesRemote(e.size, e.modified) }
-            } ?: listOf(e)
+        val queue = queueForVideo(e)
         val start = if (resume && !fromStart && !e.completed) e.progress else 0
         playing = PlayRequest(e, source, queue, start)
     }

@@ -8,13 +8,66 @@ import kotlin.math.abs
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.interfaces.IMedia
 
+enum class PlayMode(val id: String, val label: String) {
+    NEXT("next", "自动连播"),
+    PAUSE("pause", "播完停止"),
+    LOOP_ONE("loop_one", "单集循环"),
+    LOOP_ALL("loop_all", "列表循环");
+
+    companion object {
+        fun fromId(id: String?, autoFallback: Boolean = true): PlayMode =
+            entries.firstOrNull { it.id == id } ?: if (autoFallback) NEXT else PAUSE
+    }
+}
+
+enum class AudioEqMode(val id: String, val label: String) {
+    ORIGINAL("original", "原始音效"),
+    VOICE_BOOST("voice", "人声增强（夜间）"),
+    BASS_BOOST("bass", "低音增强");
+
+    companion object {
+        fun fromId(id: String?): AudioEqMode = entries.firstOrNull { it.id == id } ?: ORIGINAL
+    }
+}
+
+internal val playbackRates = listOf(.5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 3.5f, 4f, 5f)
+internal val boostRates = listOf(2f, 3f, 4f, 5f)
+internal val seekSteps = listOf(5, 10, 15, 30)
+
+internal val preferredSubLangOptions =
+    listOf(
+        "zh" to "中文优先",
+        "en" to "英语优先",
+        "ja" to "日语优先",
+        "" to "跟随视频默认",
+        "off" to "默认关闭",
+    )
+
+internal val preferredAudioLangOptions =
+    listOf(
+        "" to "跟随视频默认",
+        "zh" to "中文 / 国语",
+        "yue" to "粤语",
+        "ja" to "日语",
+        "en" to "英语",
+    )
+
+internal fun rateText(rate: Float): String {
+    val rounded = rate.toInt()
+    return if (abs(rate - rounded) < 0.001f) "${rounded}×"
+    else String.format(Locale.ROOT, "%.2f", rate).trimEnd('0').trimEnd('.') + "×"
+}
+
 /** Store a selection by language and label, never by LibVLC's per-file stream id. */
 internal data class TrackChoice(val language: String, val name: String, val index: Int)
 
 private val numberedTrack = Regex("""(?i)(?:\btrack\s*\d+|轨道\s*\d+|sub-\d+)[\s.:-]*""")
 private val languages =
     mapOf(
-        "zh" to Regex("""中文|简体|繁体|简中|繁中|普通话|国语|chinese|\b(?:zho|chi|zh|cmn|chs|cht)\b"""),
+        "zh" to
+            Regex(
+                """中文|简体|繁体|简中|繁中|简英|繁英|中英|双语|普通话|国语|chinese|\b(?:zho|chi|zh|cmn|chs|cht|hans|hant|sc|tc|gb|big5)\b"""
+            ),
         "ja" to Regex("""日语|日文|日本語|japanese|\b(?:ja|jpn)\b"""),
         "en" to Regex("""英文|英语|english|\b(?:en|eng)\b"""),
         "ko" to Regex("""韩语|韩文|korean|\b(?:ko|kor)\b"""),
@@ -24,14 +77,19 @@ private val languages =
         "es" to Regex("""西班牙语|spanish|\b(?:es|spa)\b"""),
     )
 
+private val simplifiedZh =
+    Regex("""(?i)简体|简中|简英|简日|简繁|\b(?:zh[-_]?hans|zh[-_]?cn|hans|chs|sc|gb)\b""")
+private val traditionalZh =
+    Regex("""(?i)繁体|繁中|繁英|繁日|\b(?:zh[-_]?hant|zh[-_]?tw|zh[-_]?hk|hant|cht|tc|big5)\b""")
+private val bilingualZh = Regex("""(?i)双语|中英|简英|繁英|bilingual|chs\s*[&+_.-]\s*eng""")
+
 internal fun trackChoice(index: Int, name: String?, tag: String? = null): TrackChoice {
     val title = name.orEmpty().lowercase(Locale.ROOT).replace(numberedTrack, "").trim()
     val code = tag.orEmpty().lowercase(Locale.ROOT).takeUnless { it == "und" }.orEmpty()
     val language =
         languages.entries.find { it.value.containsMatchIn(code) }?.key
-            ?: code.ifEmpty {
-                languages.entries.find { it.value.containsMatchIn(title) }?.key.orEmpty()
-            }
+            ?: languages.entries.find { it.value.containsMatchIn(title) }?.key
+            ?: code
     return TrackChoice(language, title, index)
 }
 
@@ -49,6 +107,51 @@ internal fun TrackChoice.match(available: List<TrackChoice>): TrackChoice? {
     // An unknown or missing language must not silently select a different known language.
     return if (language.isNotBlank()) matches.minByOrNull { abs(it.index - index) }
     else available.find { it.index == index && it.language.isEmpty() }
+}
+
+internal fun chineseTrackScore(choice: TrackChoice): Int {
+    if (choice.language != "zh") return -1
+    var score = 10
+    val text = choice.name
+    if (simplifiedZh.containsMatchIn(text)) score += 20
+    else if (traditionalZh.containsMatchIn(text)) score -= 4
+    if (bilingualZh.containsMatchIn(text)) score += 5
+    return score
+}
+
+/** Pick the best matching track for a global preferred language (e.g. Simplified Chinese first). */
+internal fun pickPreferredTrack(
+    available: List<TrackChoice>,
+    preferredLang: String,
+): TrackChoice? {
+    if (preferredLang.isBlank() || preferredLang == "off") return null
+    val matches = available.filter { it.language == preferredLang }
+    if (matches.isEmpty()) return null
+    if (preferredLang == "zh") {
+        return matches.maxWithOrNull(
+            compareBy<TrackChoice> { chineseTrackScore(it) }.thenByDescending { -it.index }
+        )
+    }
+    return matches.first()
+}
+
+/** Select the initial external sidecar subtitle index (-1 means do not auto-select). */
+internal fun pickPreferredSidecarIndex(
+    fileNames: List<String>,
+    saved: TrackChoice?,
+    preferredLang: String,
+): Int {
+    if (fileNames.isEmpty()) return -1
+    val choices = fileNames.mapIndexed { i, name -> trackChoice(i, name) }
+    if (saved != null) {
+        if (saved.index < 0) return -1
+        saved.match(choices)?.let { return it.index }
+    }
+    if (preferredLang == "off") return -1
+    if (preferredLang.isNotBlank()) {
+        pickPreferredTrack(choices, preferredLang)?.let { return it.index }
+    }
+    return 0
 }
 
 internal data class PlayerTrack(val id: Int, val title: String, val choice: TrackChoice)
@@ -71,9 +174,15 @@ internal fun MediaPlayer.tracks(subtitles: Boolean): List<PlayerTrack> {
         .orEmpty()
         .filter { it.id >= 0 }
         .mapIndexed { i, track ->
-            val language = metadata[track.id]?.language
-            val title = track.name?.takeIf { it.isNotBlank() } ?: "轨道 ${i+1}"
-            PlayerTrack(track.id, title, trackChoice(i, title, language))
+            val meta = metadata[track.id]
+            val language = meta?.language
+            val desc = meta?.description?.takeIf { it.isNotBlank() }
+            val title =
+                track.name?.takeIf { it.isNotBlank() }
+                    ?: desc
+                    ?: "轨道 ${i + 1}"
+            val labelForChoice = listOfNotNull(title, desc).joinToString(" ")
+            PlayerTrack(track.id, title, trackChoice(i, labelForChoice, language))
         }
 }
 
@@ -91,6 +200,18 @@ internal data class SkipTimes(val intro: Int = 0, val outro: Int = 0) {
             lengthMs - position <= outro * 1000L + (5000 * rate).toLong()
 }
 
+internal data class AbLoop(val startMs: Long = -1L, val endMs: Long = -1L) {
+    val hasStart
+        get() = startMs >= 0L
+
+    val active
+        get() = startMs >= 0L && endMs > startMs + 500L
+
+    fun shouldJump(positionMs: Long) = active && positionMs >= endMs
+}
+
+internal data class VideoChapter(val index: Int, val name: String, val startMs: Long, val durationMs: Long)
+
 internal data class WatchPrefs(
     val skip: SkipTimes = SkipTimes(),
     val speed: Float = 1f,
@@ -98,14 +219,19 @@ internal data class WatchPrefs(
     val subtitle: TrackChoice? = null,
     val audioDelayMs: Long = 0,
     val subtitleDelayMs: Long = 0,
+    val audioEq: AudioEqMode = AudioEqMode.ORIGINAL,
 )
 
 internal val captionColors = listOf(0xffffff, 0xffdf74, 0x91efff, 0x88f4bb)
+internal val captionMargins = listOf(10, 40, 85, 140)
+internal val captionMarginLabels = listOf("贴底", "默认", "偏高", "高")
 
 internal data class CaptionStyle(
     val color: Int = 0,
     val background: Boolean = false,
     val outline: Boolean = true,
+    val margin: Int = 1,
+    val encoding: SubtitleEncoding = SubtitleEncoding.AUTO,
 )
 
 internal val Entry.preferenceKey: String
@@ -126,6 +252,8 @@ internal class WatchSession(context: Context) {
                 store.getInt("color", 0).coerceIn(captionColors.indices),
                 store.getBoolean("background", false),
                 store.getBoolean("outline", true),
+                store.getInt("margin", 1).coerceIn(captionMargins.indices),
+                SubtitleEncoding.fromId(store.getString("encoding", null)),
             )
         )
         private set
@@ -137,6 +265,8 @@ internal class WatchSession(context: Context) {
             .putInt("color", style.color)
             .putBoolean("background", style.background)
             .putBoolean("outline", style.outline)
+            .putInt("margin", style.margin)
+            .putString("encoding", style.encoding.id)
             .apply()
     }
 
@@ -152,11 +282,12 @@ internal class WatchSession(context: Context) {
                 )
         return WatchPrefs(
             SkipTimes(store.getInt("$key.intro", 0), store.getInt("$key.outro", 0)),
-            store.getFloat("$key.speed", 1f),
+            store.getFloat("$key.speed", 1f).coerceIn(0.5f, 5f),
             choice("audio"),
             choice("sub"),
             store.getLong("$key.audioDelay", 0),
             store.getLong("$key.subDelay", 0),
+            AudioEqMode.fromId(store.getString("$key.eq", null)),
         )
     }
 
@@ -183,6 +314,7 @@ internal class WatchSession(context: Context) {
             .putFloat("$key.speed", prefs.speed)
             .putLong("$key.audioDelay", prefs.audioDelayMs)
             .putLong("$key.subDelay", prefs.subtitleDelayMs)
+            .putString("$key.eq", prefs.audioEq.id)
             .apply()
     }
 }

@@ -341,9 +341,90 @@ fun SettingsPage(m: PlayerModel) {
         Label("播放", 15, Mint, true)
         Column(Modifier.clip(Round).background(Panel)) {
             toggle("记住播放位置", "再次打开时接着上次的位置播放", m.resume) { m.resume = it }
-            toggle("自动播放下一集", "剧集按季、集排序，其他视频按当前目录顺序播放", m.auto) { m.auto = it }
+            SettingChoiceRow(
+                "播放模式",
+                "控制当前视频播完后的行为",
+                m.playMode.label,
+                PlayMode.entries.map { it.label },
+                PlayMode.entries.indexOf(m.playMode),
+            ) { idx ->
+                m.playMode = PlayMode.entries[idx]
+                m.saveSettings()
+            }
             toggle("硬件解码", "优先使用设备解码。遇到黑屏或花屏可关闭后重试", m.hw) { m.hw = it }
-            toggle("长按倍速", "播放时长按画面临时切换到 2 倍速", m.times) { m.times = it }
+            SettingChoiceRow(
+                "网络缓冲策略",
+                m.bufferPreset.detail,
+                m.bufferPreset.label,
+                BufferPreset.entries.map { it.label },
+                BufferPreset.entries.indexOf(m.bufferPreset),
+            ) { idx ->
+                m.bufferPreset = BufferPreset.entries[idx]
+                m.saveSettings()
+            }
+            toggle("长按倍速", "播放时长按画面临时切换到设定倍率", m.times) { m.times = it }
+            if (m.times) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 19.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Label("长按倍率", 16, Dim, modifier = Modifier.weight(1f))
+                    Segments(
+                        boostRates.map(::rateText),
+                        boostRates.indexOfFirst { it == m.boostRate }.coerceAtLeast(0),
+                    ) {
+                        m.boostRate = boostRates[it]
+                        m.saveSettings()
+                    }
+                }
+            }
+            toggle("音量增益（最高 200%）", "低音量影片可通过右侧滑动放大音量", m.volumeBoost) {
+                m.volumeBoost = it
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 19.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Label("快进 / 后退步长", 17, bold = true, modifier = Modifier.weight(1f))
+                Segments(
+                    seekSteps.map { "${it}秒" },
+                    seekSteps.indexOf(m.seekSeconds).coerceAtLeast(0),
+                ) {
+                    m.seekSeconds = seekSteps[it]
+                    m.saveSettings()
+                }
+            }
+            toggle("双击左右快进退", "开启后左侧双击后退、右侧双击快进、中间双击暂停", m.doubleTapSeek) {
+                m.doubleTapSeek = it
+            }
+            toggle("后台播放音频", "锁屏或切换应用时继续播放声音，并显示媒体通知栏（私密视频除外）", m.backgroundAudio) {
+                m.backgroundAudio = it
+            }
+            toggle("切后台自动进画中画", "播放中返回桌面自动切为悬浮小窗（私密视频除外）", m.autoPip) {
+                m.autoPip = it
+            }
+            SettingChoiceRow(
+                "默认首选字幕语言",
+                "首次播放无记忆时，自动优先匹配内嵌和外挂字幕",
+                preferredSubLangOptions.firstOrNull { it.first == m.preferredSubLang }?.second
+                    ?: "中文优先",
+                preferredSubLangOptions.map { it.second },
+                preferredSubLangOptions.indexOfFirst { it.first == m.preferredSubLang }.coerceAtLeast(0),
+            ) { idx ->
+                m.preferredSubLang = preferredSubLangOptions[idx].first
+                m.saveSettings()
+            }
+            SettingChoiceRow(
+                "默认首选音轨语言",
+                "首次播放无记忆时自动优先匹配的音轨语言",
+                preferredAudioLangOptions.firstOrNull { it.first == m.preferredAudioLang }?.second
+                    ?: "跟随视频默认",
+                preferredAudioLangOptions.map { it.second },
+                preferredAudioLangOptions.indexOfFirst { it.first == m.preferredAudioLang }.coerceAtLeast(0),
+            ) { idx ->
+                m.preferredAudioLang = preferredAudioLangOptions[idx].first
+                m.saveSettings()
+            }
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 19.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -394,7 +475,12 @@ fun SettingsPage(m: PlayerModel) {
             Dim,
             lines = 2,
         )
-        Label("双击暂停或播放，横滑快进快退，左侧上下调亮度，右侧上下调音量。", 14, Dim, lines = 3)
+        Label(
+            "双击暂停或快进退，长按临时倍速，横滑拖动进度，左侧调亮度，右侧调音量；支持外接键盘空格暂停与方向键控制。",
+            14,
+            Dim,
+            lines = 3,
+        )
     }
     if (clear)
         Confirm(
@@ -405,6 +491,44 @@ fun SettingsPage(m: PlayerModel) {
         ) {
             m.clearHistory()
         }
+}
+
+@Composable
+private fun SettingChoiceRow(
+    title: String,
+    hint: String,
+    currentLabel: String,
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable { expanded = true }
+                .padding(horizontal = 19.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Label(title, 17, bold = true)
+                Label(hint, 14, Dim, modifier = Modifier.padding(top = 3.dp, end = 10.dp), lines = 2)
+            }
+            Label(currentLabel, 15, Mint, true)
+            Icon(I.ExpandMore, null, tint = Dim, modifier = Modifier.padding(start = 4.dp))
+        }
+        DropdownMenu(expanded, { expanded = false }, containerColor = Panel) {
+            options.forEachIndexed { idx, label ->
+                DropdownMenuItem(
+                    text = { Label(label, 15, if (idx == selectedIndex) Mint else Paper, idx == selectedIndex) },
+                    onClick = {
+                        expanded = false
+                        onSelect(idx)
+                    },
+                )
+            }
+        }
+    }
 }
 
 @Composable

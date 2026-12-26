@@ -1,7 +1,11 @@
 package app.yingliu.player
 
 import android.Manifest
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.os.BatteryManager
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
@@ -11,9 +15,8 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.*
-import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
@@ -25,9 +28,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import org.videolan.libvlc.util.VLCVideoLayout
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -38,10 +46,58 @@ fun Watch(m: PlayerModel, request: PlayRequest) {
     val activity = requireNotNull(LocalActivity.current)
     val session = remember { WatchSession(activity.applicationContext) }
     val manual = remember(request.item.key) { mutableStateOf<ManualSubtitle?>(null) }
-    key(request.token) {
-        val p = remember { Playback(m, request, activity, session, manual) }
-        WatchVideo(p, (activity as? MainActivity)?.inPip == true)
+    val transform = remember(request.item.key) { mutableStateOf(VideoTransform()) }
+    // Keep audio-only mode across episode transitions; clear if navigating to a private item.
+    val audioOnly = remember { mutableStateOf(false) }
+    if (m.isPrivate(request.item) && audioOnly.value) audioOnly.value = false
+    // Reuse stable VLCVideoLayout views so PiP episode switches never recreate the pinned SurfaceView.
+    val surfaceLayout = remember(activity) { VLCVideoLayout(activity) }
+    val textureLayout = remember(activity) { VLCVideoLayout(activity) }
+    val useTexture = transform.value.active
+    val activeLayout = if (useTexture) textureLayout else surfaceLayout
+    var hideSurface by remember { mutableStateOf(false) }
+    DisposableEffect(activity) {
+        onDispose { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
     }
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        if (!hideSurface) {
+            key(useTexture) {
+                AndroidView(factory = { activeLayout }, modifier = Modifier.fillMaxSize())
+            }
+        }
+        key(request.token) {
+            val p =
+                remember {
+                    Playback(m, request, activity, activeLayout, session, manual, transform, audioOnly)
+                }
+            LaunchedEffect(p.suspended) { hideSurface = p.suspended }
+            WatchVideo(p, (activity as? MainActivity)?.inPip == true)
+        }
+    }
+}
+
+@Composable
+private fun rememberSystemStatus(): Pair<String, Int?> {
+    val context = LocalContext.current
+    var clockText by remember { mutableStateOf("") }
+    var battery by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(context) {
+        val fmt = SimpleDateFormat("HH:mm", Locale.ROOT)
+        while (isActive) {
+            clockText = fmt.format(Date())
+            val intent =
+                runCatching {
+                    context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                }.getOrNull()
+            if (intent != null) {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                battery = if (level >= 0 && scale > 0) (level * 100 / scale).coerceIn(0, 100) else null
+            }
+            delay(20_000)
+        }
+    }
+    return clockText to battery
 }
 
 @Composable
@@ -51,11 +107,25 @@ private fun WatchVideo(p: Playback, inPip: Boolean) {
     val scope = rememberCoroutineScope()
     DisposableEffect(p) {
         owner.lifecycle.addObserver(p)
-        p.start(scope)
+        p.start(scope, owner)
         onDispose {
             owner.lifecycle.removeObserver(p)
             p.close()
         }
+    }
+    val notifyPermission =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    fun requestNotifyPermissionIfNeeded() {
+        if (
+            Build.VERSION.SDK_INT >= 33 &&
+                p.layout.context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                    PackageManager.PERMISSION_GRANTED
+        ) {
+            notifyPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    LaunchedEffect(m.backgroundAudio, p.audioOnly) {
+        if (!p.sensitive && (m.backgroundAudio || p.audioOnly)) requestNotifyPermissionIfNeeded()
     }
     val subtitlePicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -104,11 +174,12 @@ private fun WatchVideo(p: Playback, inPip: Boolean) {
                 p.visible = true
                 p.toast = "点锁图标解锁"
             }
+            p.audioOnly -> p.toggleAudioOnly()
             else -> m.exitPlayer()
         }
     }
-    LaunchedEffect(p.taps, p.visible, p.playing, p.panel, p.preview != null, p.locked) {
-        if (p.visible && (p.playing || p.locked) && p.panel == null && p.preview == null) {
+    LaunchedEffect(p.taps, p.visible, p.playing, p.panel, p.preview != null, p.locked, p.audioOnly) {
+        if (!p.audioOnly && p.visible && (p.playing || p.locked) && p.panel == null && p.preview == null) {
             delay(3800)
             p.visible = false
         }
@@ -119,8 +190,7 @@ private fun WatchVideo(p: Playback, inPip: Boolean) {
             p.toast = ""
         }
     }
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
-        if (!p.suspended) AndroidView(factory = { p.layout }, modifier = Modifier.fillMaxSize())
+    Box(Modifier.fillMaxSize()) {
         if (inPip) {
             if (p.failure != null) Label("播放中断", 14, modifier = Modifier.align(Alignment.Center))
             return@Box
@@ -139,12 +209,22 @@ private fun WatchVideo(p: Playback, inPip: Boolean) {
                     Dim,
                     modifier = Modifier.padding(vertical = 18.dp),
                 )
-                if (p.importing) Busy() else Primary("继续播放") { p.retry() }
+                if (p.importing) Busy() else Primary("继续播放") { p.retry(preservePause = false) }
                 if (p.toast.isNotEmpty())
                     Label(p.toast, 14, Dim, modifier = Modifier.padding(12.dp), lines = 3)
             }
             Box(Modifier.padding(18.dp)) {
                 Tool(Icons.AutoMirrored.Rounded.ArrowBack, "退出播放") { m.exitPlayer() }
+            }
+        } else if (p.failure == null && p.audioOnly) {
+            AudioOnlyOverlay(p)
+            p.panel?.let { menu ->
+                key(menu) {
+                    WatchMenu(p, menu, ::capture) {
+                        p.pause()
+                        subtitlePicker.launch(arrayOf("*/*"))
+                    }
+                }
             }
         } else if (p.failure == null) {
             Gestures(p)
@@ -162,17 +242,37 @@ private fun WatchVideo(p: Playback, inPip: Boolean) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Busy()
+                    val statusText =
+                        when {
+                            p.waitingForFonts -> "正在准备字幕字体"
+                            p.bufferPercent in 1..99 && p.readSpeedBps > 0 ->
+                                "正在缓冲 ${p.bufferPercent}%  ·  ${speedText(p.readSpeedBps)}"
+                            p.readSpeedBps > 0 -> "正在读取视频  ·  ${speedText(p.readSpeedBps)}"
+                            else -> "正在读取视频"
+                        }
+                    Label(statusText, 14, Dim, modifier = Modifier.padding(top = 14.dp))
+                }
+            else if (p.buffering) {
+                Row(
+                    Modifier.align(Alignment.TopCenter)
+                        .padding(top = 75.dp)
+                        .background(Color.Black.copy(.65f), CircleShape)
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Busy()
                     Label(
-                        if (p.waitingForFonts) "正在准备字幕字体" else "正在读取视频",
-                        14,
-                        Dim,
-                        modifier = Modifier.padding(top = 14.dp),
+                        "缓冲 ${p.bufferPercent}%" +
+                            if (p.readSpeedBps > 0) " · ${speedText(p.readSpeedBps)}" else "",
+                        13,
+                        Paper,
                     )
                 }
-            else if (p.buffering) Busy(Modifier.align(Alignment.TopCenter).padding(top = 75.dp))
+            }
             val text =
                 when {
-                    p.boosting -> "正在 2× 播放"
+                    p.boosting -> "正在 ${rateText(p.m.boostRate)} 播放"
                     else -> p.toast
                 }
             val target = p.preview
@@ -202,6 +302,29 @@ private fun WatchVideo(p: Playback, inPip: Boolean) {
                         .background(Color.Black.copy(.75f), CircleShape)
                         .padding(horizontal = 20.dp, vertical = 10.dp),
                 )
+            if (p.abLoop.hasStart && p.panel == null && !p.locked) {
+                Row(
+                    Modifier.align(Alignment.BottomStart)
+                        .padding(start = 20.dp, bottom = if (p.visible) 124.dp else 22.dp)
+                        .clip(Round)
+                        .background(Night.copy(.92f))
+                        .padding(start = 14.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Label(
+                        if (p.abLoop.active)
+                            "A-B  ${clock(p.abLoop.startMs)} → ${clock(p.abLoop.endMs)}"
+                        else "起点 A  ${clock(p.abLoop.startMs)}",
+                        14,
+                        Mint,
+                        true,
+                    )
+                    if (!p.abLoop.active) {
+                        TextButton(onClick = p::markAbLoop) { Label("设 B 点", 14, Paper, true) }
+                    }
+                    TextButton(onClick = p::clearAbLoop) { Label("清除", 14, Heart) }
+                }
+            }
             if (p.countdown > 0 && p.panel == null && p.preview == null && p.playing) {
                 Row(
                     Modifier.align(Alignment.BottomEnd)
@@ -231,8 +354,200 @@ private fun WatchVideo(p: Playback, inPip: Boolean) {
                 ) {
                     TextButton(onClick = m::exitPlayer) { Label("返回") }
                     if (m.hw)
-                        TextButton(onClick = { p.retry(true) }) { Label("关闭硬件解码重试", 15, Mint) }
-                    Primary("重试", I.Refresh) { p.retry() }
+                        TextButton(onClick = { p.retry(software = true, preservePause = false) }) {
+                            Label("关闭硬件解码重试", 15, Mint)
+                        }
+                    Primary("重试", I.Refresh) { p.retry(preservePause = false) }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AudioOnlyOverlay(p: Playback) {
+    Box(Modifier.fillMaxSize().displayCutoutPadding()) {
+        Poster(p.item, modifier = Modifier.fillMaxSize())
+        Box(Modifier.fillMaxSize().background(Night.copy(.84f)))
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Tool(Icons.AutoMirrored.Rounded.ArrowBack, "退出播放") { p.m.exitPlayer() }
+            Label("后台听视频模式", 18, Mint, true, Modifier.weight(1f).padding(horizontal = 8.dp))
+            Tool(I.MoreVert, "更多") { p.panel = PanelKind.More }
+        }
+        Column(
+            Modifier.align(Alignment.Center).widthIn(max = 480.dp).padding(horizontal = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(Modifier.size(168.dp).clip(RoundedCornerShape(22.dp)).background(Panel)) {
+                Poster(p.item, true, Modifier.fillMaxSize())
+                Icon(
+                    I.Headphones,
+                    null,
+                    Modifier.align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .background(Night.copy(.8f), CircleShape)
+                        .padding(8.dp)
+                        .size(22.dp),
+                    tint = Mint,
+                )
+            }
+            Spacer(Modifier.height(20.dp))
+            Label(p.item.shortTitle(), 22, bold = true, lines = 2)
+            Label(
+                "已关闭视频解码以省电，锁屏或切后台可继续收听",
+                14,
+                Dim,
+                modifier = Modifier.padding(top = 6.dp, bottom = 18.dp),
+                lines = 2,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val t = p.preview ?: p.time
+                Label(clock(t), 13, bold = true)
+                val fraction = if (p.length <= 0) 0f else (t.toFloat() / p.length).coerceIn(0f, 1f)
+                Slider(
+                    value = fraction,
+                    onValueChange = { p.preview = (p.length * it).roundToLong() },
+                    onValueChangeFinished = {
+                        p.preview?.let(p::seek)
+                        p.preview = null
+                    },
+                    modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
+                    enabled = p.length > 0,
+                    thumb = { Box(Modifier.size(14.dp).background(Mint, CircleShape)) },
+                    track = {
+                        PlaybackTrack(fraction, p.bufferedFraction, p.chapters, p.abLoop, p.length)
+                    },
+                )
+                Label(clock(p.length), 13, Dim)
+            }
+            Spacer(Modifier.height(14.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                Tool(I.SkipPrevious, "上一集", if (p.prev != null) Paper else Dim) {
+                    p.prev?.let { p.m.play(it, true) }
+                }
+                SeekStepTool(forward = false, seconds = p.m.seekSeconds, edge = 46, glyph = 27) {
+                    p.seek(p.time - p.m.seekSeconds * 1000L)
+                }
+                Tool(
+                    if (p.playing) I.Pause else I.PlayArrow,
+                    if (p.playing) "暂停" else "播放",
+                    Ink,
+                    Mint,
+                    edge = 66,
+                    glyph = 38,
+                ) {
+                    p.toggle()
+                }
+                SeekStepTool(forward = true, seconds = p.m.seekSeconds, edge = 46, glyph = 27) {
+                    p.seek(p.time + p.m.seekSeconds * 1000L)
+                }
+                Tool(I.SkipNext, "下一集", if (p.next != null) Paper else Dim) {
+                    p.onRemoteNext()
+                }
+            }
+            Spacer(Modifier.height(22.dp))
+            Primary("恢复视频画面", I.Videocam) { p.toggleAudioOnly() }
+        }
+    }
+}
+
+@Composable
+private fun SeekStepTool(
+    forward: Boolean,
+    seconds: Int,
+    bg: Color = Color.Transparent,
+    edge: Int = 46,
+    glyph: Int = 25,
+    onClick: () -> Unit,
+) {
+    val label = if (forward) "前进 $seconds 秒" else "后退 $seconds 秒"
+    val builtIn =
+        when (seconds) {
+            5 -> if (forward) I.Forward5 else I.Replay5
+            10 -> if (forward) I.Forward10 else I.Replay10
+            30 -> if (forward) I.Forward30 else I.Replay30
+            else -> null
+        }
+    if (builtIn != null) {
+        Tool(builtIn, label, bg = bg, edge = edge, glyph = glyph, click = onClick)
+    } else {
+        Box(
+            Modifier.size(edge.dp).clip(CircleShape).background(bg).clickable(onClick = onClick),
+            Alignment.Center,
+        ) {
+            Icon(
+                I.Replay,
+                label,
+                tint = Paper,
+                modifier =
+                    Modifier.size(glyph.dp).graphicsLayer(scaleX = if (forward) -1f else 1f),
+            )
+            Label(
+                seconds.toString(),
+                (glyph * 0.34f).roundToInt().coerceIn(9, 13),
+                Paper,
+                true,
+                Modifier.padding(top = (glyph * 0.1f).dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlaybackTrack(
+    fraction: Float,
+    buffered: Float,
+    chapters: List<VideoChapter>,
+    abLoop: AbLoop,
+    length: Long,
+) {
+    Box(
+        Modifier.fillMaxWidth()
+            .height(5.dp)
+            .clip(CircleShape)
+            .background(Color.White.copy(.22f))
+    ) {
+        if (buffered > fraction) {
+            Box(
+                Modifier.fillMaxHeight()
+                    .fillMaxWidth(buffered.coerceIn(0f, 1f))
+                    .background(Color.White.copy(.36f))
+            )
+        }
+        Box(
+            Modifier.fillMaxHeight()
+                .fillMaxWidth(fraction.coerceIn(0f, 1f))
+                .background(Mint)
+        )
+        if (length > 0L && (chapters.size > 1 || abLoop.hasStart)) {
+            Canvas(Modifier.fillMaxSize()) {
+                if (abLoop.hasStart) {
+                    val startX = (abLoop.startMs.toFloat() / length).coerceIn(0f, 1f) * size.width
+                    val endX =
+                        if (abLoop.active) (abLoop.endMs.toFloat() / length).coerceIn(0f, 1f) * size.width
+                        else (startX + 4.dp.toPx()).coerceAtMost(size.width)
+                    drawRect(
+                        color = Color(0xffffdf74),
+                        topLeft = androidx.compose.ui.geometry.Offset(startX, 0f),
+                        size = androidx.compose.ui.geometry.Size((endX - startX).coerceAtLeast(3.dp.toPx()), size.height),
+                    )
+                }
+                if (chapters.size > 1) {
+                    chapters.drop(1).forEach { ch ->
+                        val cx = (ch.startMs.toFloat() / length).coerceIn(0f, 1f) * size.width
+                        drawRect(
+                            color = Color.Black.copy(.7f),
+                            topLeft = androidx.compose.ui.geometry.Offset(cx - 1.dp.toPx(), 0f),
+                            size = androidx.compose.ui.geometry.Size(2.dp.toPx(), size.height),
+                        )
+                    }
                 }
             }
         }
@@ -243,13 +558,32 @@ private fun WatchVideo(p: Playback, inPip: Boolean) {
 private fun Gestures(p: Playback) {
     Box(
         Modifier.fillMaxSize()
-            .pointerInput(p, p.locked) {
+            .pointerInput(p, p.locked, p.m.doubleTapSeek, p.m.seekSeconds, p.m.volumeBoost) {
                 detectTapGestures(
                     onTap = {
                         p.visible = !p.visible
                         p.taps++
                     },
-                    onDoubleTap = { if (!p.locked) p.toggle() else p.visible = true },
+                    onDoubleTap = { offset ->
+                        if (p.locked) {
+                            p.visible = true
+                        } else if (p.m.doubleTapSeek && size.width > 0) {
+                            val ratio = offset.x / size.width
+                            when {
+                                ratio < 0.32f -> {
+                                    p.seek(p.time - p.m.seekSeconds * 1000L)
+                                    p.toast = "后退 ${p.m.seekSeconds} 秒"
+                                }
+                                ratio > 0.68f -> {
+                                    p.seek(p.time + p.m.seekSeconds * 1000L)
+                                    p.toast = "前进 ${p.m.seekSeconds} 秒"
+                                }
+                                else -> p.toggle()
+                            }
+                        } else {
+                            p.toggle()
+                        }
+                    },
                     onLongPress = { if (!p.locked && p.playing) p.boost(true) },
                     onPress = {
                         try {
@@ -260,7 +594,7 @@ private fun Gestures(p: Playback) {
                     },
                 )
             }
-            .pointerInput(p, p.locked) {
+            .pointerInput(p, p.locked, p.m.volumeBoost) {
                 if (p.locked) return@pointerInput
                 var x = 0f
                 var y = 0f
@@ -269,6 +603,7 @@ private fun Gestures(p: Playback) {
                 var start = 0L
                 var light = 0f
                 var volume = 0
+                val maxVolume = if (p.m.volumeBoost) 200 else 100
                 detectDragGestures(
                     onDragStart = { o ->
                         x = 0f
@@ -296,7 +631,7 @@ private fun Gestures(p: Playback) {
                     } else if (horizontal == false) {
                         val d = -y / size.height * 1.4f
                         if (left) p.changeLight(light + d)
-                        else p.changeVolume(volume + (d * 100).roundToInt())
+                        else p.changeVolume(volume + (d * maxVolume).roundToInt())
                     }
                 }
             }
@@ -309,6 +644,7 @@ private fun Controls(p: Playback) {
     val small = LocalCompact.current
     val edge = if (small) 10.dp else 25.dp
     val shade = Color.Black.copy(.72f)
+    val (clockText, battery) = rememberSystemStatus()
     Box(
         Modifier.fillMaxSize()
             .background(
@@ -330,11 +666,33 @@ private fun Controls(p: Playback) {
                 p.item.shortTitle(),
                 if (small) 16 else 20,
                 bold = true,
-                modifier = Modifier.weight(1f).padding(start = 6.dp, end = 12.dp),
+                modifier = Modifier.weight(1f).padding(start = 6.dp, end = 10.dp),
             )
-            if (!small) ChipLabel(p.item.resolution, Modifier.padding(end = 15.dp))
+            if (!small) ChipLabel(p.item.resolution, Modifier.padding(end = 10.dp))
             if (!small && p.session.sleep.deadline > 0)
                 ChipLabel("定时 " + clock(p.session.remaining), Modifier.padding(end = 8.dp))
+            if (clockText.isNotEmpty()) {
+                Row(
+                    Modifier.padding(end = if (small) 4.dp else 10.dp)
+                        .background(Color.Black.copy(.42f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Label(clockText, 12, Paper, true)
+                    battery?.let { pct ->
+                        Icon(
+                            if (pct <= 20) I.BatteryAlert else I.BatteryStd,
+                            null,
+                            Modifier.size(14.dp),
+                            tint = if (pct <= 20) Heart else Dim,
+                        )
+                        Label("$pct%", 12, if (pct <= 20) Heart else Dim)
+                    }
+                }
+            }
+            Tool(I.ScreenRotation, "切换横竖屏") { p.toggleOrientation() }
+            if (!small && !p.sensitive) Tool(I.Headphones, "后台听视频") { p.toggleAudioOnly() }
             if (!small && p.supportsPip) Tool(I.PictureInPictureAlt, "画中画") { p.enterPip() }
             if (!small && !p.sensitive) Tool(I.PhotoCamera, "截图保存") { p.panel = PanelKind.Capture }
             if (!p.sensitive) p.indexedItem?.takeUnless { it.hidden }?.let { HeartButton(it, p.m) }
@@ -350,8 +708,14 @@ private fun Controls(p: Playback) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (small) 21.dp else 45.dp),
             ) {
-                Tool(I.Replay10, "后退 10 秒", bg = Color.Black.copy(.32f), edge = 58, glyph = 35) {
-                    p.seek(p.time - 10_000)
+                SeekStepTool(
+                    forward = false,
+                    seconds = p.m.seekSeconds,
+                    bg = Color.Black.copy(.32f),
+                    edge = 58,
+                    glyph = 35,
+                ) {
+                    p.seek(p.time - p.m.seekSeconds * 1000L)
                 }
                 Tool(
                     if (p.playing) I.Pause else I.PlayArrow,
@@ -363,8 +727,14 @@ private fun Controls(p: Playback) {
                 ) {
                     p.toggle()
                 }
-                Tool(I.Forward10, "前进 10 秒", bg = Color.Black.copy(.32f), edge = 58, glyph = 35) {
-                    p.seek(p.time + 10_000)
+                SeekStepTool(
+                    forward = true,
+                    seconds = p.m.seekSeconds,
+                    bg = Color.Black.copy(.32f),
+                    edge = 58,
+                    glyph = 35,
+                ) {
+                    p.seek(p.time + p.m.seekSeconds * 1000L)
                 }
             }
         Column(
@@ -384,7 +754,9 @@ private fun Controls(p: Playback) {
                     modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
                     enabled = p.length > 0,
                     thumb = { Box(Modifier.size(15.dp).background(Mint, CircleShape)) },
-                    track = { ProgressBar(fraction, Modifier.fillMaxWidth()) },
+                    track = {
+                        PlaybackTrack(fraction, p.bufferedFraction, p.chapters, p.abLoop, p.length)
+                    },
                 )
                 Label(clock(p.length), 14, Paper, true)
             }
@@ -392,27 +764,46 @@ private fun Controls(p: Playback) {
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement =
-                    if (small) Arrangement.SpaceEvenly else Arrangement.spacedBy(8.dp),
+                    if (small) Arrangement.SpaceEvenly else Arrangement.spacedBy(6.dp),
             ) {
                 p.next?.let { next -> Tool(I.SkipNext, "下一个") { p.m.play(next, true) } }
                 if (!small) {
+                    val activeChapter =
+                        remember(p.chapters, p.time) {
+                            if (p.chapters.size <= 1) null
+                            else p.chapters.lastOrNull { p.time >= it.startMs }?.name
+                        }
+                    val subtitleHint =
+                        activeChapter
+                            ?: p.next
+                                ?.let {
+                                    (if (it.episodeInfo() == null) "下一部" else "下一集") +
+                                        "  ·  " +
+                                        it.shortTitle()
+                                }
+                                .orEmpty()
                     Label(
-                        p.next
-                            ?.let {
-                                (if (it.episodeInfo() == null) "下一部" else "下一集") +
-                                    "  ·  " +
-                                    it.shortTitle()
-                            }
-                            .orEmpty(),
+                        subtitleHint,
                         14,
                         Dim,
                         modifier = Modifier.weight(1f).padding(end = 10.dp),
                     )
                 }
+                if (p.chapters.size > 1 && !small) {
+                    Row(
+                        Modifier.clip(Round)
+                            .clickable { p.panel = PanelKind.Chapters }
+                            .padding(horizontal = 8.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(I.Bookmarks, "章节", Modifier.size(21.dp), tint = Paper)
+                        Label(" 章节", 15)
+                    }
+                }
                 Label(
-                    "${p.rate}×",
+                    rateText(p.rate),
                     16,
-                    Paper,
+                    if (p.rate != 1f) Mint else Paper,
                     true,
                     Modifier.clip(Round).clickable { p.panel = PanelKind.Speed }.padding(12.dp),
                 )
@@ -457,7 +848,7 @@ private fun WatchMenu(
     Box(Modifier.fillMaxSize().background(Color.Black.copy(.25f)).clickable { p.panel = null }) {
         Column(
             Modifier.align(Alignment.CenterEnd)
-                .widthIn(max = 344.dp)
+                .widthIn(max = 360.dp)
                 .fillMaxWidth()
                 .fillMaxHeight()
                 .background(Night.copy(.96f))
@@ -474,25 +865,59 @@ private fun WatchMenu(
                 )
                 Tool(I.Close, "关闭") { p.panel = null }
             }
-            if (menu == PanelKind.Queue)
-                LazyColumn {
-                    items(p.req.queue, key = { it.key }) { e ->
-                        option(e.shortTitle(), e.key == p.req.item.key) {
-                            if (e.key != p.req.item.key) p.m.play(e)
-                        }
-                    }
-                }
-            else
+            if (menu == PanelKind.Queue) {
+                QueueMenu(p)
+            } else {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     when (menu) {
-                        PanelKind.Speed ->
-                            listOf(.5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f).forEach { r ->
-                                option("${r}×", r == p.rate) { p.speed(r) }
+                        PanelKind.Speed -> {
+                            playbackRates.forEach { r ->
+                                option(rateText(r), abs(r - p.rate) < 0.01f) { p.speed(r) }
                             }
-                        PanelKind.Fit ->
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Line)
+                            Label("长按临时倍速", 14, Dim, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                boostRates.forEach { b ->
+                                    val on = abs(b - p.m.boostRate) < 0.01f
+                                    Label(
+                                        rateText(b),
+                                        14,
+                                        if (on) Ink else Paper,
+                                        true,
+                                        Modifier.clip(CircleShape)
+                                            .background(if (on) Mint else Panel)
+                                            .clickable {
+                                                p.m.boostRate = b
+                                                p.m.saveSettings()
+                                                p.toast = "长按倍速已设为 ${rateText(b)}"
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+                        }
+                        PanelKind.Fit -> {
                             scaleLabels.forEachIndexed { i, name ->
                                 option(name, i == p.scale) { p.zoom(i) }
                             }
+                            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Line)
+                            Label(
+                                "画面变换  ·  ${p.transform.label}",
+                                14,
+                                Dim,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                            option("旋转画面 90°（当前 ${p.transform.rotation}°）", p.transform.rotation != 0) {
+                                p.rotateVideo()
+                            }
+                            option("水平镜像翻转", p.transform.mirrored) { p.toggleMirror() }
+                            if (p.transform.active) {
+                                option("重置画面旋转与镜像") { p.resetTransform() }
+                            }
+                        }
                         PanelKind.Sound,
                         PanelKind.Sub ->
                             if (vlc != null) {
@@ -507,8 +932,12 @@ private fun WatchMenu(
                                         )
                                     }
                                 if (subs) {
-                                    if (!p.sensitive) option("从设备加载字幕") { subtitlePicker() }
-                                    option("字幕样式") { p.panel = PanelKind.Style }
+                                    PlaybackOption("从媒体源选择字幕") { p.panel = PanelKind.RemoteSub }
+                                    if (!p.sensitive) {
+                                        option("从设备加载字幕") { subtitlePicker() }
+                                        PlaybackOption("搜索在线字幕") { p.panel = PanelKind.OnlineSub }
+                                    }
+                                    PlaybackOption("字幕样式与编码") { p.panel = PanelKind.Style }
                                     option("关闭字幕", current < 0) { p.choose(true, null) }
                                 }
                                 tracks.forEach { track ->
@@ -518,7 +947,10 @@ private fun WatchMenu(
                                 }
                                 if (tracks.isEmpty())
                                     Label(
-                                        if (subs) "未发现字幕，请检查同名字幕文件" else "未发现音轨",
+                                        if (subs) {
+                                            if (p.sensitive) "未发现字幕，可从当前媒体源选择字幕"
+                                            else "未发现字幕，可从媒体源、本机或在线搜索加载"
+                                        } else "未发现音轨",
                                         14,
                                         Dim,
                                         modifier = Modifier.padding(12.dp),
@@ -526,14 +958,14 @@ private fun WatchMenu(
                                     )
                                 else {
                                     HorizontalDivider(
-                                        Modifier.padding(vertical = 15.dp),
+                                        Modifier.padding(vertical = 14.dp),
                                         color = Line,
                                     )
                                     Label(
                                         "同步调整  ·  $offset ms",
                                         15,
                                         Dim,
-                                        modifier = Modifier.padding(12.dp),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                     )
                                     Row(
                                         Modifier.fillMaxWidth(),
@@ -559,6 +991,20 @@ private fun WatchMenu(
                                         }
                                     }
                                 }
+                                if (!subs) {
+                                    HorizontalDivider(Modifier.padding(vertical = 14.dp), color = Line)
+                                    Label(
+                                        "音效模式",
+                                        15,
+                                        Dim,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    )
+                                    AudioEqMode.entries.forEach { mode ->
+                                        PlaybackOption(mode.label, p.prefs.audioEq == mode) {
+                                            p.setAudioEq(mode)
+                                        }
+                                    }
+                                }
                             }
                         PanelKind.More -> {
                             Label(
@@ -569,13 +1015,33 @@ private fun WatchMenu(
                                 lines = 4,
                             )
                             if (!p.sensitive) {
-                                option("投屏") {
+                                option("投屏（DLNA / Chromecast）") {
                                     p.pause()
                                     p.m.cast(p.item, p.time)
                                 }
-                                if (p.supportsPip) option("画中画") { p.enterPip() }
-                                option("截图保存") { p.panel = PanelKind.Capture }
+                                option(
+                                    if (p.audioOnly) "恢复视频画面" else "后台听视频（仅音频）",
+                                    p.audioOnly,
+                                ) {
+                                    p.toggleAudioOnly()
+                                }
+                                if (p.supportsPip && !p.audioOnly) option("画中画") { p.enterPip() }
+                                if (!p.audioOnly) PlaybackOption("截图保存") { p.panel = PanelKind.Capture }
                             }
+                            option("切换横竖屏") { p.toggleOrientation() }
+                            if (p.chapters.size > 1) {
+                                PlaybackOption("章节（${p.chapters.size}）") {
+                                    p.panel = PanelKind.Chapters
+                                }
+                            }
+                            val abLabel =
+                                when {
+                                    p.abLoop.active ->
+                                        "A-B 循环  ·  ${clock(p.abLoop.startMs)} → ${clock(p.abLoop.endMs)}"
+                                    p.abLoop.hasStart -> "A-B 循环  ·  已设 A 点，点设 B 点"
+                                    else -> "A-B 片段循环  ·  设当前为 A 点"
+                                }
+                            option(abLabel, p.abLoop.hasStart) { p.markAbLoop() }
                             val timer = p.session.sleep
                             val remaining =
                                 when {
@@ -583,17 +1049,34 @@ private fun WatchMenu(
                                     timer.deadline > 0 -> "  ·  " + clock(p.session.remaining)
                                     else -> ""
                                 }
-                            option("睡眠定时" + remaining) { p.panel = PanelKind.Sleep }
-                            option("跳过片头片尾") { p.panel = PanelKind.Skip }
+                            PlaybackOption("睡眠定时" + remaining) { p.panel = PanelKind.Sleep }
+                            PlaybackOption("跳过片头片尾") { p.panel = PanelKind.Skip }
                             option("从头播放") { p.seek(0) }
-                            option("自动播放下一集", p.m.auto) {
-                                p.m.auto = !p.m.auto
-                                p.m.saveSettings()
+                            HorizontalDivider(Modifier.padding(vertical = 8.dp), color = Line)
+                            Label(
+                                "播放模式",
+                                14,
+                                Dim,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                            PlayMode.entries.forEach { mode ->
+                                PlaybackOption(mode.label, p.m.playMode == mode) {
+                                    p.m.playMode = mode
+                                    p.m.saveSettings()
+                                    p.toast = "播放模式：${mode.label}"
+                                }
                             }
-                            option("长按 2 倍速", p.m.times) {
+                            HorizontalDivider(Modifier.padding(vertical = 8.dp), color = Line)
+                            option("长按 ${rateText(p.m.boostRate)} 倍速", p.m.times) {
                                 p.m.times = !p.m.times
                                 p.m.saveSettings()
                             }
+                            option("音量增益（最高 200%）", p.m.volumeBoost) {
+                                p.m.volumeBoost = !p.m.volumeBoost
+                                if (!p.m.volumeBoost && p.volume > 100) p.changeVolume(100)
+                                p.m.saveSettings()
+                            }
+                            PlaybackOption("媒体与解码信息") { p.panel = PanelKind.Info }
                             option(if (p.m.hw) "切换到软件解码" else "切换到硬件解码") {
                                 p.m.hw = !p.m.hw
                                 p.m.saveSettings()
@@ -601,8 +1084,8 @@ private fun WatchMenu(
                             }
                             HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Line)
                             Label(
-                                if (p.sensitive) "私密播放期间仅临时记忆偏好，已关闭截图、投屏和画中画。"
-                                else "为${p.group}记住音轨、字幕、同步偏移、倍速和片头片尾时长。",
+                                if (p.sensitive) "私密播放期间仅临时记忆偏好，已关闭截图、投屏、画中画和后台播放。"
+                                else "为${p.group}记住音轨、字幕、音效、同步偏移、倍速和片头片尾时长。",
                                 14,
                                 Dim,
                                 lines = 4,
@@ -616,10 +1099,30 @@ private fun WatchMenu(
                         PanelKind.Skip -> SkipMenu(p)
                         PanelKind.Sleep -> SleepMenu(p)
                         PanelKind.Style -> StyleMenu(p)
+                        PanelKind.Chapters -> ChaptersMenu(p)
+                        PanelKind.Info -> MediaInfoMenu(p)
+                        PanelKind.RemoteSub -> RemoteSubtitleMenu(p)
+                        PanelKind.OnlineSub -> OnlineSubtitleMenu(p)
                         PanelKind.Capture ->
                             if (!p.sensitive) {
                                 if (p.capturing) Busy()
-                                else {
+                                else if (p.usedTextureView) {
+                                    val hasSub = (p.player?.spuTrack ?: -1) >= 0
+                                    option(
+                                        if (hasSub) "保存当前画面（含变换与字幕）" else "保存当前画面（含变换）"
+                                    ) {
+                                        capture(hasSub)
+                                    }
+                                    Label(
+                                        if (hasSub)
+                                            "画面已旋转或镜像，截图会保留当前方向、镜像和显示中的字幕。如需无字幕截图，请先关闭字幕或重置画面变换。"
+                                        else "截图将保留当前旋转/镜像方向，保存到系统相册。",
+                                        14,
+                                        Dim,
+                                        lines = 5,
+                                        modifier = Modifier.padding(12.dp),
+                                    )
+                                } else {
                                     option("仅截取画面") { capture(false) }
                                     option("画面和字幕") { capture(true) }
                                     Label(
@@ -633,6 +1136,7 @@ private fun WatchMenu(
                         PanelKind.Queue -> Unit
                     }
                 }
+            }
         }
     }
 }

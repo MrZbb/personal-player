@@ -164,6 +164,14 @@ fun FeatureSettings(m: PlayerModel) {
         ) {
             catalog.settings = true
         }
+        OptionRow(
+            I.Subtitles,
+            "在线字幕（伪射手 ASSRT）",
+            if (m.onlineSubs.configured) "已配置令牌，可在播放页手动搜索下载字幕"
+            else "未配置，填入自己的 ASSRT 令牌即可在播放页搜字幕",
+        ) {
+            m.onlineSubs.settings = true
+        }
         OptionRow(I.Sync, "跨设备同步", if (sync.enabled) sync.status else "通过 HTTPS WebDAV 同步进度和收藏") {
             sync.show = true
         }
@@ -236,10 +244,13 @@ fun FeatureDialogs(m: PlayerModel) {
         if (m.downloads.show) DownloadDialog(m)
         if (m.sync.show) SyncDialog(m.sync)
         if (catalog.settings) CatalogSettings(catalog)
+        if (m.onlineSubs.settings) OnlineSubtitleSettings(m.onlineSubs)
         catalog.item?.let {
             if (!m.isPrivate(it)) CatalogDialog(catalog, it)
             else LaunchedEffect(it) { catalog.close() }
         }
+    } else if (m.onlineSubs.settings) {
+        OnlineSubtitleSettings(m.onlineSubs)
     }
     m.castTarget?.let {
         if (!m.isPrivate(it.item)) CastDialog(m, it) else LaunchedEffect(it) { m.castTarget = null }
@@ -342,6 +353,44 @@ private fun DownloadDialog(m: PlayerModel) {
 private fun LibraryTools.isLockedForDownload(item: Entry, sources: List<Source>): Boolean {
     val source = sources.find { it.id == item.source } ?: return true
     return isLocked(source, item.path)
+}
+
+@Composable
+private fun OnlineSubtitleSettings(subs: OnlineSubtitles) {
+    var token by remember { mutableStateOf("") }
+    val close = { subs.settings = false }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Label("在线字幕（伪射手 ASSRT）", 21, bold = true) },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Label(
+                    "填写自己的伪射手（assrt.net）API 令牌。仅在播放页手动点击搜索时发送片名查询，私密播放期间不会启用。",
+                    14,
+                    Dim,
+                    lines = 5,
+                )
+                OutlinedTextField(
+                    token,
+                    { token = it },
+                    Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    label = { Text(if (subs.configured) "令牌已保存，留空保留" else "ASSRT API 令牌") },
+                )
+                if (subs.status.isNotBlank()) Label(subs.status, 14, Heart, lines = 4)
+                if (subs.configured)
+                    TextButton(onClick = subs::clear) { Label("停用并移除令牌", 15, Heart) }
+            }
+        },
+        dismissButton = { TextButton(onClick = close) { Label("取消") } },
+        confirmButton = {
+            TextButton(enabled = !subs.busy, onClick = { subs.save(token) }) { Text("保存") }
+        },
+    )
 }
 
 @Composable

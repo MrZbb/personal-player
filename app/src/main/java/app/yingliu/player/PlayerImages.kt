@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -13,6 +14,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.PixelCopy
 import android.view.SurfaceView
+import android.view.TextureView
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -118,49 +120,75 @@ private fun saveShot(context: Context, picture: Bitmap) {
     }
 }
 
+internal fun transformedDimensions(width: Int, height: Int, rotation: Int): Pair<Int, Int> =
+    if (((rotation % 360) + 360) % 360 % 180 != 0) height to width else width to height
+
+internal fun applyBitmapTransform(source: Bitmap, rotation: Int, mirrored: Boolean): Bitmap {
+    val norm = ((rotation % 360) + 360) % 360
+    if (norm == 0 && !mirrored) return source
+    val matrix = Matrix()
+    if (mirrored) matrix.postScale(-1f, 1f)
+    if (norm != 0) matrix.postRotate(norm.toFloat())
+    return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+}
+
 /** Capture only LibVLC's video and optional subtitle surfaces, never the surrounding UI. */
 internal suspend fun Playback.saveScreenshot(includeSubtitles: Boolean) {
     if (sensitive || m.isPrivate(req.item) || suspended || capturing) return
     val vlc = player ?: return
     capturing = true
     try {
-        val surface =
-            checkNotNull(layout.findViewById<SurfaceView>(org.videolan.R.id.surface_video))
-        val track = vlc.currentVideoTrack
-        val w = track?.width?.takeIf { it > 0 } ?: surface.width
-        val h = track?.height?.takeIf { it > 0 } ?: surface.height
-        check(w > 0 && h > 0)
-        // Bound allocations for large sources and memory-constrained devices.
-        val limit = if (Runtime.getRuntime().maxMemory() < 256L * 1024 * 1024) 1920 else 3840
-        val scale = minOf(1f, limit.toFloat() / maxOf(w, h))
-        val frame =
-            Bitmap.createBitmap(
-                (w * scale).toInt().coerceAtLeast(1),
-                (h * scale).toInt().coerceAtLeast(1),
-                Bitmap.Config.ARGB_8888,
-            )
+        val surface = layout.findViewById<SurfaceView>(org.videolan.R.id.surface_video)
+        val texture = layout.findViewById<TextureView>(org.videolan.R.id.texture_video)
+        val rawFrame: Bitmap =
+            if (!usedTextureView && surface != null) {
+                val track = vlc.currentVideoTrack
+                val w = track?.width?.takeIf { it > 0 } ?: surface.width
+                val h = track?.height?.takeIf { it > 0 } ?: surface.height
+                check(w > 0 && h > 0)
+                // Bound allocations for large sources and memory-constrained devices.
+                val limit = if (Runtime.getRuntime().maxMemory() < 256L * 1024 * 1024) 1920 else 3840
+                val scale = minOf(1f, limit.toFloat() / maxOf(w, h))
+                val bmp =
+                    Bitmap.createBitmap(
+                        (w * scale).toInt().coerceAtLeast(1),
+                        (h * scale).toInt().coerceAtLeast(1),
+                        Bitmap.Config.ARGB_8888,
+                    )
+                if (!surface.pixels(bmp)) {
+                    bmp.recycle()
+                    error("PixelCopy failed")
+                }
+                bmp
+            } else {
+                checkNotNull(texture?.bitmap)
+            }
+        var output: Bitmap = rawFrame
         try {
-            check(surface.pixels(frame))
             currentCoroutineContext().ensureActive()
-            if (includeSubtitles && vlc.spuTrack >= 0) {
+            if (includeSubtitles && !usedTextureView && surface != null && vlc.spuTrack >= 0) {
                 val layer =
                     checkNotNull(
                         layout.findViewById<SurfaceView>(org.videolan.R.id.surface_subtitles)
                     )
-                val sub = Bitmap.createBitmap(frame.width, frame.height, Bitmap.Config.ARGB_8888)
+                val sub = Bitmap.createBitmap(rawFrame.width, rawFrame.height, Bitmap.Config.ARGB_8888)
                 try {
                     check(layer.pixels(sub))
                     currentCoroutineContext().ensureActive()
-                    Canvas(frame).drawBitmap(sub, 0f, 0f, null)
+                    Canvas(rawFrame).drawBitmap(sub, 0f, 0f, null)
                 } finally {
                     sub.recycle()
                 }
             }
+            if (usedTextureView && transform.active) {
+                output = applyBitmapTransform(rawFrame, transform.rotation, transform.mirrored)
+            }
             check(!suspended && !m.isPrivate(req.item))
-            withContext(Dispatchers.IO) { saveShot(layout.context.applicationContext, frame) }
+            withContext(Dispatchers.IO) { saveShot(layout.context.applicationContext, output) }
             toast = "截图已保存到相册"
         } finally {
-            frame.recycle()
+            if (output !== rawFrame) output.recycle()
+            rawFrame.recycle()
         }
     } catch (e: CancellationException) {
         throw e
@@ -186,12 +214,17 @@ internal fun readSubtitle(input: InputStream, limit: Int = 8 * 1024 * 1024): Byt
     return out.toByteArray()
 }
 
-internal fun manualSubtitle(context: Context, uri: Uri): ManualSubtitle {
+internal fun manualSubtitle(
+    context: Context,
+    uri: Uri,
+    encoding: SubtitleEncoding = SubtitleEncoding.AUTO,
+): ManualSubtitle {
     val resolver = context.contentResolver
     val ext =
         resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0)?.ext() else null
         } ?: uri.lastPathSegment.orEmpty().ext()
     require(ext in subExt)
-    return ManualSubtitle(ext, checkNotNull(resolver.openInputStream(uri)).use { readSubtitle(it) })
+    val raw = checkNotNull(resolver.openInputStream(uri)).use { readSubtitle(it) }
+    return ManualSubtitle(ext, decodeSubtitleBytes(raw, encoding))
 }

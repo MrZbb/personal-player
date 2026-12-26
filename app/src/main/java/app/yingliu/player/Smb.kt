@@ -30,6 +30,7 @@ import java.io.File
 import java.io.IOException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 private class UnexpectedGuest : IOException()
 
@@ -325,6 +326,279 @@ private class SmbShare(
     override fun close() = client.close()
 }
 
+/** Buffer preset for network streaming prefetch and LibVLC caching. */
+enum class BufferPreset(
+    val id: Int,
+    val label: String,
+    val detail: String,
+    val cacheMs: Int,
+    val maxBlocks: Int,
+    val aheadBlocks: Int,
+) {
+    STANDARD(0, "标准（8 MB）", "省内存，适合局域网常规片源", 1500, 16, 8),
+    SMOOTH(1, "流畅（16 MB）", "推荐，兼顾起播速度与拖动流畅度", 3000, 32, 16),
+    ENHANCED_4K(2, "4K 增强（32 MB）", "更大异步预读，适合高码率 4K 原盘或公网 WebDAV", 5000, 64, 32);
+
+    companion object {
+        fun fromId(id: Int): BufferPreset = entries.firstOrNull { it.id == id } ?: SMOOTH
+    }
+}
+
+internal fun effectivePrefetchBlocks(
+    requestedBlocks: Int,
+    blockSize: Int,
+    maxHeapBytes: Long = Runtime.getRuntime().maxMemory(),
+): Int {
+    val safeMaxBytes =
+        if (maxHeapBytes > 0L) (maxHeapBytes / 7L).coerceAtLeast(4L * 1024 * 1024)
+        else requestedBlocks.toLong() * blockSize
+    val byHeap = (safeMaxBytes / blockSize.coerceAtLeast(1)).toInt().coerceAtLeast(8)
+    return minOf(requestedBlocks.coerceAtLeast(8), byHeap)
+}
+
+/**
+ * Multi-block LRU + sequential background read-ahead window.
+ * Keeps LibVLC's positional reads non-blocking while streaming 4K/high-bitrate media over
+ * SMB/WebDAV/FTP/NFS, and tracks live read throughput and ahead buffered bytes.
+ */
+internal class AsyncPrefetchWindow(
+    val length: Long,
+    private val blockSize: Int = 512 * 1024,
+    maxBlocks: Int = 32,
+    aheadBlocks: Int = 16,
+    private val fetch: (Long, ByteArray, Int, Int) -> Int,
+) : Closeable {
+    private class Block(val index: Long, val data: ByteArray, val size: Int)
+
+    private val maxCachedBlocks = effectivePrefetchBlocks(maxBlocks, blockSize)
+    private val maxAheadBlocks = minOf(aheadBlocks, (maxCachedBlocks / 2).coerceAtLeast(2))
+    private val cacheLock = Object()
+    private val ioLock = Any()
+    private val blocks = LinkedHashMap<Long, Block>(maxCachedBlocks + 4, 0.75f, true)
+    private var inFlightBlock = -1L
+    @Volatile private var urgentBlock = -1L
+    @Volatile private var readCursor = 0L
+    @Volatile private var closed = false
+    @Volatile private var prefetchDisabled = false
+
+    // Sliding throughput tracker (bytes per second).
+    private val speedLock = Any()
+    private val samples = ArrayDeque<Pair<Long, Long>>()
+    private var sampleBytes = 0L
+
+    private val worker =
+        Thread(
+            { prefetchLoop() },
+            "yingliu-prefetch",
+        )
+            .apply {
+                isDaemon = true
+                start()
+            }
+
+    private val totalBlocks: Long
+        get() = if (length <= 0L) 0L else (length + blockSize - 1) / blockSize
+
+    private fun recordThroughput(bytes: Int) {
+        if (bytes <= 0) return
+        val now = System.nanoTime()
+        val cutoff = now - 2_000_000_000L
+        synchronized(speedLock) {
+            samples.addLast(now to bytes.toLong())
+            sampleBytes += bytes
+            while (samples.isNotEmpty() && samples.first().first < cutoff) {
+                sampleBytes -= samples.removeFirst().second
+            }
+        }
+    }
+
+    fun bytesPerSecond(): Long {
+        val now = System.nanoTime()
+        val cutoff = now - 2_000_000_000L
+        synchronized(speedLock) {
+            while (samples.isNotEmpty() && samples.first().first < cutoff) {
+                sampleBytes -= samples.removeFirst().second
+            }
+            if (samples.isEmpty()) return 0L
+            val spanNs = (now - samples.first().first).coerceAtLeast(350_000_000L)
+            return (sampleBytes * 1_000_000_000L) / spanNs
+        }
+    }
+
+    fun readPosition(): Long = readCursor
+
+    fun bufferedAheadBytes(): Long {
+        val cursor = readCursor.coerceIn(0L, length)
+        if (cursor >= length) return 0L
+        var idx = cursor / blockSize
+        var offsetInBlock = (cursor % blockSize).toInt()
+        var total = 0L
+        synchronized(cacheLock) {
+            while (idx < totalBlocks) {
+                val block = blocks[idx] ?: break
+                val avail = (block.size - offsetInBlock).coerceAtLeast(0)
+                total += avail
+                if (block.size < blockSize) break
+                idx++
+                offsetInBlock = 0
+            }
+        }
+        return total
+    }
+
+    fun read(position: Long, target: ByteArray, offset: Int, size: Int): Int {
+        require(position >= 0 && offset >= 0 && size >= 0 && offset <= target.size - size)
+        if (closed) throw IOException("Window closed")
+        if (position >= length || size == 0) return 0
+        var done = 0
+        val total = minOf(size.toLong(), length - position).toInt()
+        while (done < total) {
+            if (closed) throw IOException("Window closed")
+            val at = position + done
+            readCursor = at
+            val idx = at / blockSize
+            val block = getOrFetch(idx)
+            val from = (at - idx * blockSize).toInt()
+            if (from >= block.size) throw IOException("Unexpected end of remote file")
+            val take = minOf(block.size - from, total - done)
+            block.data.copyInto(target, offset + done, from, from + take)
+            done += take
+            readCursor = position + done
+        }
+        synchronized(cacheLock) { cacheLock.notifyAll() }
+        return done
+    }
+
+    private fun getOrFetch(idx: Long): Block {
+        synchronized(cacheLock) {
+            blocks[idx]?.let { return it }
+            urgentBlock = idx
+            cacheLock.notifyAll()
+        }
+        return try {
+            loadBlock(idx)
+        } finally {
+            synchronized(cacheLock) {
+                if (urgentBlock == idx) urgentBlock = -1L
+                cacheLock.notifyAll()
+            }
+        }
+    }
+
+    private fun loadBlock(idx: Long): Block {
+        synchronized(ioLock) {
+            if (closed) throw IOException("Window closed")
+            synchronized(cacheLock) {
+                blocks[idx]?.let { return it }
+                inFlightBlock = idx
+            }
+            try {
+                val start = idx * blockSize
+                val expected = minOf(blockSize.toLong(), length - start).toInt()
+                val buf = ByteArray(expected)
+                var filled = 0
+                while (filled < expected) {
+                    if (closed) throw IOException("Window closed")
+                    val n = fetch(start + filled, buf, filled, expected - filled)
+                    if (n <= 0) throw IOException("Unexpected end of remote file")
+                    recordThroughput(n)
+                    filled += n
+                    // Yield early if a seek wants another block and we already filled a chunk,
+                    // except when this block itself is the urgent foreground read.
+                    if (urgentBlock >= 0L && urgentBlock != idx && filled > 0) break
+                }
+                val block = Block(idx, buf, filled)
+                // Only cache full blocks (or EOF tail block) while window is still open.
+                if (filled == expected && !closed) {
+                    synchronized(cacheLock) {
+                        if (!closed) {
+                            blocks[idx] = block
+                            while (blocks.size > maxCachedBlocks) {
+                                val oldest = blocks.entries.iterator().next().key
+                                if (oldest == idx) break
+                                blocks.remove(oldest)
+                            }
+                        }
+                    }
+                }
+                return block
+            } finally {
+                synchronized(cacheLock) {
+                    if (inFlightBlock == idx) inFlightBlock = -1L
+                    cacheLock.notifyAll()
+                }
+            }
+        }
+    }
+
+    internal fun cachedBlockCount(): Int = synchronized(cacheLock) { blocks.size }
+
+    private fun nextPrefetchBlock(): Long {
+        if (prefetchDisabled || closed) return -1L
+        val currentIdx = readCursor / blockSize
+        val limit = minOf(totalBlocks, currentIdx + maxAheadBlocks + 1)
+        synchronized(cacheLock) {
+            for (i in (currentIdx + 1) until limit) {
+                if (i !in blocks && i != inFlightBlock) return i
+            }
+        }
+        return -1L
+    }
+
+    private fun prefetchLoop() {
+        try {
+            while (!closed) {
+                val target =
+                    synchronized(cacheLock) {
+                        while (!closed && (urgentBlock >= 0L || nextPrefetchBlock() < 0L)) {
+                            try {
+                                cacheLock.wait(250)
+                            } catch (_: InterruptedException) {
+                                if (closed) return
+                            }
+                        }
+                        if (closed) -1L else nextPrefetchBlock()
+                    }
+                if (target < 0L || closed) continue
+                try {
+                    loadBlock(target)
+                } catch (_: OutOfMemoryError) {
+                    prefetchDisabled = true
+                    synchronized(cacheLock) { blocks.clear() }
+                    return
+                } catch (_: Exception) {
+                    if (closed) return
+                    // Transient prefetch errors must not kill playback; foreground read retries.
+                    synchronized(cacheLock) {
+                        try {
+                            cacheLock.wait(250)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                    }
+                }
+            }
+        } finally {
+            synchronized(cacheLock) { blocks.clear() }
+        }
+    }
+
+    fun cancel() {
+        closed = true
+        synchronized(cacheLock) {
+            blocks.clear()
+            cacheLock.notifyAll()
+        }
+        worker.interrupt()
+    }
+
+    override fun close() {
+        cancel()
+        runCatching { worker.join(1500) }
+        synchronized(cacheLock) { blocks.clear() }
+    }
+}
+
 /** A seekable window. SMB servers may cap a request below our chosen block size. */
 internal class ReadWindow(
     val length: Long,
@@ -361,21 +635,37 @@ internal class ReadWindow(
 
 /**
  * Keep SMB credentials out of URIs, logs and local HTTP endpoints. VLC sees a read-only seekable
- * fd.
+ * fd backed by an async read-ahead buffer.
  */
 class RemoteVideo
 private constructor(
     val fd: ParcelFileDescriptor,
+    val length: Long,
+    private val window: AsyncPrefetchWindow,
+    private val detachCallback: () -> Unit,
     private val handler: Handler,
     private val thread: HandlerThread,
     private val closeShare: () -> Unit,
 ) : Closeable {
+    fun bytesPerSecond(): Long = window.bytesPerSecond()
+
+    fun bufferedAheadBytes(): Long = window.bufferedAheadBytes()
+
+    fun readPosition(): Long = window.readPosition()
+
+    /** Immediately stop background prefetching and drop all cached blocks before teardown. */
+    fun cancelPrefetch() {
+        detachCallback()
+        window.cancel()
+    }
+
     companion object {
         fun open(
             ctx: Context,
             db: LibraryDb,
             source: Source,
             item: Entry,
+            preset: BufferPreset = BufferPreset.SMOOTH,
             failed: () -> Unit,
         ): RemoteVideo {
             fun connect() = Share.connect(source, db.password(source))
@@ -386,24 +676,32 @@ private constructor(
                 runCatching { opened?.close() }
                 runCatching { share.close() }
             }
+            var cache: AsyncPrefetchWindow? = null
             try {
                 var file = share.open(item.path).also { opened = it }
                 val length = file.length
                 check(length > 0)
-                val cache =
-                    ReadWindow(length, 1024 * 1024) { at, buffer, n ->
+                val prefetch =
+                    AsyncPrefetchWindow(
+                        length = length,
+                        blockSize = 512 * 1024,
+                        maxBlocks = preset.maxBlocks,
+                        aheadBlocks = preset.aheadBlocks,
+                    ) { at, buffer, offset, n ->
                         try {
-                            file.read(buffer, at, 0, n)
+                            file.read(buffer, at, offset, n)
                         } catch (e: Exception) {
                             release()
                             share = connect()
                             file = share.open(item.path).also { opened = it }
                             if (file.length != length) throw IOException("File changed")
-                            file.read(buffer, at, 0, n)
+                            file.read(buffer, at, offset, n)
                         }
                     }
+                cache = prefetch
                 worker.start()
                 val handler = Handler(worker.looper)
+                val activeWindow = AtomicReference<AsyncPrefetchWindow?>(prefetch)
                 val callback =
                     object : ProxyFileDescriptorCallback() {
                         private var broken = false
@@ -411,9 +709,11 @@ private constructor(
                         override fun onGetSize() = length
 
                         override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
-                            if (broken) throw ErrnoException("read", OsConstants.EIO)
+                            val currentWindow = activeWindow.get()
+                            if (broken || currentWindow == null)
+                                throw ErrnoException("read", OsConstants.EIO)
                             return try {
-                                cache.read(offset, data, 0, size)
+                                currentWindow.read(offset, data, 0, size)
                             } catch (e: Exception) {
                                 broken = true
                                 failed()
@@ -421,7 +721,9 @@ private constructor(
                             }
                         }
 
-                        override fun onRelease() = Unit
+                        override fun onRelease() {
+                            activeWindow.set(null)
+                        }
                     }
                 val fd =
                     ctx.getSystemService(StorageManager::class.java)
@@ -430,8 +732,17 @@ private constructor(
                             callback,
                             handler,
                         )
-                return RemoteVideo(fd, handler, worker, ::release)
+                return RemoteVideo(
+                    fd = fd,
+                    length = length,
+                    window = prefetch,
+                    detachCallback = { activeWindow.set(null) },
+                    handler = handler,
+                    thread = worker,
+                    closeShare = ::release,
+                )
             } catch (e: Throwable) {
+                runCatching { cache?.close() }
                 if (worker.isAlive) worker.quitSafely()
                 release()
                 throw e
@@ -440,10 +751,13 @@ private constructor(
     }
 
     override fun close() {
+        cancelPrefetch()
         runCatching { fd.close() }
         handler.post {
             try {
+                // Close underlying socket/share first so any blocked read aborts immediately.
                 closeShare()
+                window.close()
             } finally {
                 thread.quitSafely()
             }
@@ -452,32 +766,66 @@ private constructor(
 }
 
 internal fun subtitleCacheName(video: String, sub: String, index: Int): String {
-    require(index in 0..7 && isSidecar(video, sub))
-    val tag =
-        sub.stem()
-            .drop(video.stem().length)
-            .take(48)
-            .filter { it.isLetterOrDigit() || it in ".-_" }
-            .trim('.', '-', '_')
-    return "sub-$index" + (if (tag.isEmpty()) "" else ".$tag") + ".${sub.ext()}"
+    require(index in 0..15 && isSidecar(video, sub))
+    return subtitleCacheNameFromPath(video, sub, index)
 }
 
-fun loadSubtitles(dir: File, db: LibraryDb, source: Source, item: Entry): List<File> {
+fun loadSubtitles(
+    dir: File,
+    db: LibraryDb,
+    source: Source,
+    item: Entry,
+    encoding: SubtitleEncoding = SubtitleEncoding.AUTO,
+): List<File> {
     if (item.name.ext() == "iso") return emptyList()
     return Share.connect(source, db.password(source)).use { share ->
-        val files =
-            share
-                .list(parent(item.path))
-                .filter { !it.folder && it.size in 0..8_388_608 && isSidecar(item.name, it.name) }
-                .sortedBy { it.name }
-                .take(8)
-        files.mapIndexedNotNull { i, sub ->
-            runCatching {
-                    val out = File(dir, subtitleCacheName(item.name, sub.name, i))
-                    out.writeBytes(share.small(sub, 8_388_608))
-                    out
-                }
-                .getOrNull()
-        }
+        val folder = parent(item.path)
+        val siblings = share.list(folder)
+        val singleVideo = siblings.count { !it.folder && it.name.ext() in movieExt } <= 1
+        val candidates = mutableListOf<Entry>()
+        siblings
+            .filter { !it.folder && it.size in 1..8_388_608 && isSidecar(item.name, it.name) }
+            .sortedBy { it.name }
+            .forEach(candidates::add)
+        // Also scan standard subtitle subdirectories (Subs/, Subtitles/, 字幕/).
+        val videoStem = item.name.stem()
+        siblings
+            .filter { it.folder && isSubtitleSubdir(it.name) }
+            .sortedBy { it.name }
+            .forEach { subDir ->
+                val subChildren = runCatching { share.list(subDir.path) }.getOrDefault(emptyList())
+                subChildren
+                    .filter {
+                        !it.folder &&
+                            it.size in 1..8_388_608 &&
+                            it.name.ext() in subExt &&
+                            (singleVideo || isSidecar(item.name, it.name))
+                    }
+                    .sortedBy { it.name }
+                    .forEach(candidates::add)
+                // Scene layout: Subs/<VideoStem>/*.srt
+                subChildren
+                    .filter { it.folder && it.name.equals(videoStem, ignoreCase = true) }
+                    .forEach { nested ->
+                        runCatching { share.list(nested.path) }
+                            .getOrDefault(emptyList())
+                            .filter { !it.folder && it.size in 1..8_388_608 && it.name.ext() in subExt }
+                            .sortedBy { it.name }
+                            .forEach(candidates::add)
+                    }
+            }
+        candidates
+            .distinctBy { it.path }
+            .take(12)
+            .mapIndexedNotNull { i, sub ->
+                runCatching {
+                        val raw = share.small(sub, 8_388_608)
+                        val normalized = decodeSubtitleBytes(raw, encoding)
+                        val out = File(dir, subtitleCacheNameFromPath(item.name, sub.name, i))
+                        out.writeBytes(normalized)
+                        out
+                    }
+                    .getOrNull()
+            }
     }
 }

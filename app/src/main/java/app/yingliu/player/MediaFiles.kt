@@ -40,8 +40,23 @@ private fun offlineDirectory(ctx: Context, item: Entry) =
 private fun offlineFile(ctx: Context, item: Entry) =
     File(offlineDirectory(ctx, item), "${item.modified}-${item.size}.video")
 
-internal class VideoHandle(val fd: ParcelFileDescriptor, private val owner: Closeable = fd) :
-    Closeable {
+internal class VideoHandle(
+    val fd: ParcelFileDescriptor,
+    val length: Long = 0L,
+    val offline: Boolean = false,
+    private val metrics: RemoteVideo? = null,
+    private val owner: Closeable = fd,
+) : Closeable {
+    fun bytesPerSecond(): Long = metrics?.bytesPerSecond() ?: 0L
+
+    fun bufferedAheadBytes(): Long = metrics?.bufferedAheadBytes() ?: 0L
+
+    fun readPosition(): Long = metrics?.readPosition() ?: 0L
+
+    fun cancelPrefetch() {
+        metrics?.cancelPrefetch()
+    }
+
     override fun close() = owner.close()
 }
 
@@ -50,14 +65,19 @@ internal fun openPlaybackVideo(
     db: LibraryDb,
     source: Source,
     item: Entry,
+    preset: BufferPreset = BufferPreset.SMOOTH,
     failed: () -> Unit,
 ): VideoHandle {
     val file = offlineFile(context, item)
     if (item.size > 0 && file.length() == item.size) {
-        return VideoHandle(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY))
+        return VideoHandle(
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY),
+            length = file.length(),
+            offline = true,
+        )
     }
-    val remote = RemoteVideo.open(context, db, source, item, failed)
-    return VideoHandle(remote.fd, remote)
+    val remote = RemoteVideo.open(context, db, source, item, preset, failed)
+    return VideoHandle(remote.fd, length = remote.length, offline = false, metrics = remote, owner = remote)
 }
 
 internal fun loadPlaybackSubtitles(
@@ -66,15 +86,25 @@ internal fun loadPlaybackSubtitles(
     db: LibraryDb,
     source: Source,
     item: Entry,
+    encoding: SubtitleEncoding = SubtitleEncoding.AUTO,
 ): List<File> {
     if (item.size > 0 && offlineFile(context, item).length() == item.size) {
-        return offlineDirectory(context, item)
-            .listFiles()
-            .orEmpty()
-            .filter { it.isFile && it.extension.lowercase() in subExt }
-            .sortedBy { it.name }
+        val offlineSubs =
+            offlineDirectory(context, item)
+                .listFiles()
+                .orEmpty()
+                .filter { it.isFile && it.extension.lowercase() in subExt }
+                .sortedBy { it.name }
+        if (encoding == SubtitleEncoding.AUTO) return offlineSubs
+        return offlineSubs.mapIndexedNotNull { i, src ->
+            runCatching {
+                val out = File(dir, "offline-$i.${src.extension.lowercase()}")
+                out.writeBytes(decodeSubtitleBytes(src.readBytes(), encoding))
+                out
+            }.getOrNull()
+        }
     }
-    return loadSubtitles(dir, db, source, item)
+    return loadSubtitles(dir, db, source, item, encoding)
 }
 
 internal class ChangedFile : IOException()
