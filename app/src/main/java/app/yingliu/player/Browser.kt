@@ -139,7 +139,7 @@ private fun Sources(m: PlayerModel, close: () -> Unit) {
                     Modifier.size(23.dp),
                     tint = folderColors[i % folderColors.size],
                 )
-                Label(e.name, 15, modifier = Modifier.padding(start = 10.dp))
+                Label(e.display, 15, modifier = Modifier.padding(start = 10.dp))
             }
         }
     }
@@ -172,7 +172,7 @@ fun FilesPage(m: PlayerModel) {
         remember(m.entries, loc, m.sort) {
             m.entries
                 .filter { it.source == s.id && !it.hidden && parent(it.path) == dir }
-                .ordered(m.sort)
+                .ordered(m.sort, byTitle = s.kind == SourceKind.EMBY)
         }
     Row(Modifier.fillMaxSize()) {
         if (!small) Sources(m) {}
@@ -203,7 +203,7 @@ fun FilesPage(m: PlayerModel) {
                     chain.forEachIndexed { index, segment ->
                         Icon(I.ChevronRight, null, Modifier.size(24.dp), tint = Dim)
                         Label(
-                            segment,
+                            if (s.kind == SourceKind.EMBY) m.entries.find { it.source == s.id && it.path == segment }?.display ?: "媒体库" else segment,
                             19,
                             if (index == chain.lastIndex) Paper else Dim,
                             true,
@@ -231,7 +231,9 @@ fun FilesPage(m: PlayerModel) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Label(
-                    if (choosingShare) "${entries.size} 个共享文件夹  ·  选择一个进入"
+                    if (s.kind == SourceKind.EMBY) {
+                        if (dir.isEmpty()) "${entries.size} 个媒体库  ·  选择一个进入" else "${entries.size} 个视频  ·  Emby 原画"
+                    } else if (choosingShare) "${entries.size} 个共享文件夹  ·  选择一个进入"
                     else
                         "${entries.count { it.folder }} 个文件夹  ·  ${entries.count { !it.folder }} 个视频",
                     14,
@@ -257,7 +259,7 @@ fun FilesPage(m: PlayerModel) {
                 else if (!choosingShare)
                     TextButton(onClick = { m.scan(s, dir) }) {
                         Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, null, Modifier.size(21.dp))
-                        Label(" 扫描入库", 15, Mint, true)
+                        Label(if (s.kind == SourceKind.EMBY) " 同步片库" else " 扫描入库", 15, Mint, true)
                     }
             }
             m.error?.let {
@@ -269,6 +271,7 @@ fun FilesPage(m: PlayerModel) {
                         Box(Modifier.fillMaxSize(), Alignment.Center) { Busy() }
                     entries.isEmpty() && m.error != null ->
                         Empty(I.WifiOff, "无法读取目录") { Primary("重试", I.Refresh) { m.open(s, dir) } }
+                    entries.isEmpty() && s.kind == SourceKind.EMBY -> Empty(I.VideoLibrary, "暂无可用视频", "请检查 Emby 片库及账号权限")
                     entries.isEmpty() -> Empty(I.FolderOpen, "没有可播放的文件", "这里只显示目录和视频文件")
                     m.grid ->
                         LazyVerticalGrid(
@@ -321,7 +324,7 @@ fun VideoList(m: PlayerModel, entries: List<Entry>, file: Boolean = false) {
                             )
                     }
                 Column(Modifier.weight(1f).padding(horizontal = 13.dp)) {
-                    Label(if (file) e.name else e.shortTitle(), 16, bold = true)
+                    Label(if (file && m.sources.none { it.id == e.source && it.kind == SourceKind.EMBY }) e.name else e.shortTitle(), 16, bold = true)
                     val status =
                         when {
                             e.hidden -> "文件已移走"
@@ -357,10 +360,10 @@ fun VideoList(m: PlayerModel, entries: List<Entry>, file: Boolean = false) {
 fun LibraryPage(m: PlayerModel) {
     val page = m.page
     val small = LocalCompact.current
-    val library = m.tools.publicLibrary
+    val library = if (page == Page.History || page == Page.Favorites) m.tools.publicLibrary else m.tools.browsingLibrary
     val results =
         remember(library, page, m.category, m.sort, m.query) {
-            val query = m.query.trim()
+            val words = m.query.words()
             when (page) {
                 Page.History ->
                     library
@@ -370,11 +373,7 @@ fun LibraryPage(m: PlayerModel) {
                 Page.Search ->
                     library
                         .filter {
-                            !it.hidden &&
-                                (it.name.contains(query, true) ||
-                                    it.title.contains(query, true) ||
-                                    it.episodeInfo()?.title?.contains(query, true) == true ||
-                                    it.path.contains(query, true))
+                            !it.hidden && (words.isEmpty() || it.searchable().let { text -> words.all { word -> word in text } })
                         }
                         .ordered(m.sort)
                 else ->
@@ -407,7 +406,7 @@ fun LibraryPage(m: PlayerModel) {
                     m.query,
                     { m.query = it },
                     Modifier.weight(1f).focusRequester(focus),
-                    placeholder = { Text("搜索已浏览或扫描的文件、目录和片名") },
+                    placeholder = { Text("搜索片名、演员、番号、标签和文件") },
                     shape = CircleShape,
                     singleLine = true,
                     leadingIcon = { Icon(I.Search, null) },
@@ -585,6 +584,7 @@ fun Details(m: PlayerModel, e: Entry) {
             if (!isPrivate) PlaylistButton(m, e)
             VideoActions(m, e)
         }
+        if (!e.folder && !isPrivate && !e.hidden) FilmLinks(m,e)
         if (e.description.isNotEmpty())
             Label(e.description, 16, Paper, modifier = Modifier.padding(top = 20.dp), lines = 60)
         HorizontalDivider(Modifier.padding(vertical = 19.dp), color = Line)
@@ -596,7 +596,9 @@ fun Details(m: PlayerModel, e: Entry) {
             bold = true,
         )
         Label(
-            join(source.share, e.path),
+            if (source.kind == SourceKind.EMBY) {
+                listOfNotNull("Emby", m.entries.find { it.source == e.source && it.path == parent(e.path) }?.display, e.display).joinToString(" / ")
+            } else join(source.share, e.path),
             15,
             Dim,
             modifier = Modifier.padding(top = 6.dp),

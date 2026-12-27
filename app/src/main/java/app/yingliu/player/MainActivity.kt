@@ -233,31 +233,40 @@ private val covers =
 
 @Composable
 fun Poster(e: Entry, portrait: Boolean = false, modifier: Modifier = Modifier) {
-    val ctx = LocalContext.current
     val name = if (portrait) e.poster.ifEmpty { e.artwork } else e.artwork.ifEmpty { e.poster }
-    val bitmap by
-        produceState<ImageBitmap?>(null, name) {
-            value =
-                if (name.isEmpty()) null
-                else
-                    withContext(Dispatchers.IO) {
-                        val file = File(ctx.cacheDir, "covers/$name")
-                        val id = "$name-${file.lastModified()}"
-                        (covers[id]
-                                ?: BitmapFactory.decodeFile(file.path)?.also { covers.put(id, it) })
-                            ?.asImageBitmap()
-                    }
-        }
+    val bitmap = cachedImage(name)
     val shade = folderColors[(e.key.hashCode() and 0x7fffffff) % folderColors.size]
     Box(
         modifier.background(Brush.linearGradient(listOf(shade.copy(.23f), Panel))),
         contentAlignment = Alignment.Center,
     ) {
-        val image = bitmap
-        if (image != null)
-            Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        if (bitmap != null) Image(bitmap, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         else Icon(I.Movie, null, Modifier.size(36.dp), tint = shade.copy(.6f))
     }
+}
+
+private val LocalPlayer = staticCompositionLocalOf<PlayerModel?> { null }
+
+@Composable
+internal fun cachedImage(name: String): ImageBitmap? {
+    val ctx = LocalContext.current
+    val model = LocalPlayer.current
+    val source = if ("-emby-" in name) model?.sources?.find { it.kind == SourceKind.EMBY && name.startsWith("${it.id}-emby-") } else null
+    var bitmap by remember(name) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(name, source) {
+        if (validSegment(name))
+            bitmap = withContext(Dispatchers.IO) {
+                val file = File(ctx.cacheDir, "covers/$name")
+                if (!file.exists() && source != null && model != null) {
+                    runCatching { model.art.fetchEmby(source, name, model.db) }
+                }
+                if (!file.isFile) return@withContext null
+                val id = "$name-${file.lastModified()}"
+                (covers[id] ?: BitmapFactory.decodeFile(file.path)?.also { covers.put(id, it) })
+                    ?.asImageBitmap()
+            }
+    }
+    return bitmap
 }
 
 @Composable
@@ -298,7 +307,7 @@ private fun PlayerApp(m: PlayerModel) {
     }
     BoxWithConstraints(Modifier.fillMaxSize().background(Night)) {
         val narrow = maxWidth < 700.dp
-        CompositionLocalProvider(LocalCompact provides narrow) {
+        CompositionLocalProvider(LocalCompact provides narrow, LocalPlayer provides m) {
             if (!m.initialized) Busy(Modifier.align(Alignment.Center))
             else if (m.playing == null) {
                 val showDevices =
@@ -312,6 +321,7 @@ private fun PlayerApp(m: PlayerModel) {
                                 holder.SaveableStateProvider(m.page.name) {
                                     when (m.page) {
                                         Page.Home -> Home(m)
+                                        Page.Discover -> DiscoverPage(m)
                                         Page.Files -> FilesPage(m)
                                         Page.Settings -> SettingsPage(m)
                                         else -> LibraryPage(m)
@@ -376,16 +386,17 @@ private fun Navigation(m: PlayerModel, bottom: Boolean) {
         listOf(
             Page.Home to I.Home,
             Page.Library to I.Movie,
+            Page.Discover to I.Explore,
             Page.Files to I.Folder,
             Page.Favorites to I.FavoriteBorder,
             Page.Settings to I.Settings,
         )
     @Composable
-    fun item(pair: Pair<Page, ImageVector>, height: Dp) {
+    fun item(pair: Pair<Page, ImageVector>, height: Dp, modifier: Modifier = Modifier.width(66.dp)) {
         val current = m.page == pair.first
         val color = if (current) Mint else Dim
         Column(
-            Modifier.size(if (bottom) 64.dp else 66.dp, height)
+            modifier.height(height)
                 .clip(RoundedCornerShape(16.dp))
                 .background(if (current) Mint.copy(.11f) else Color.Transparent)
                 .clickable { m.nav(pair.first) },
@@ -413,7 +424,7 @@ private fun Navigation(m: PlayerModel, bottom: Boolean) {
             Modifier.fillMaxWidth().background(Rail).padding(vertical = 5.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            pages.forEach { item(it, 54.dp) }
+            pages.forEach { item(it, 54.dp, Modifier.weight(1f)) }
         }
     else
         BoxWithConstraints(Modifier.width(86.dp).fillMaxHeight().background(Rail)) {

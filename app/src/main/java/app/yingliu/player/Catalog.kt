@@ -18,6 +18,7 @@ data class OnlineInfo(
     val plot: String,
     val poster: String = "",
     val backdrop: String = "",
+    val film: FilmInfo = FilmInfo(),
 )
 
 data class CatalogMatch(val id: Long, val title: String, val original: String, val year: String)
@@ -148,7 +149,26 @@ internal class Tmdb(
         context.ensureActive()
         val backdrop =
             runCatching { image(obj.optString("backdrop_path"), "w1280", source) }.getOrDefault("")
-        return OnlineInfo(match.title.take(160), plot, poster, backdrop)
+        fun names(field: String): List<String> {
+            val data = obj.optJSONArray(field) ?: return emptyList()
+            return (0 until minOf(data.length(), 30))
+                .mapNotNull {
+                    data.optJSONObject(it)?.optString("name")?.trim()?.takeIf(String::isNotEmpty)
+                }
+                .distinct()
+        }
+        val film =
+            FilmInfo(
+                original = match.original,
+                year = match.year.toIntOrNull() ?: 0,
+                rating = normalizedRating(score, 10.0),
+                ratingSource = "TMDB",
+                actors = actors.split("、").filter(String::isNotBlank).map { Performer(it) },
+                genres = names("genres"),
+                studios = names("production_companies"),
+                collection = obj.optJSONObject("belongs_to_collection")?.optString("name").orEmpty(),
+            )
+        return OnlineInfo(match.title.take(160), plot, poster, backdrop, film)
     }
 }
 

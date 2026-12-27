@@ -191,7 +191,7 @@ private class CastSession(private val m: PlayerModel, private val target: CastTa
                     val tempDir = File(app.cacheDir, "cast-sub/${System.nanoTime()}").apply { mkdirs() }
                     subDir = tempDir
                     val subs =
-                        runCatching { loadPlaybackSubtitles(app, tempDir, m.db, source, item) }
+                        runCatching { loadPlaybackSubtitles(app, tempDir, m.db, source, item) { !m.tools.isPrivate(source, it) } }
                             .getOrDefault(emptyList())
                     val subIdx = pickPreferredSidecarIndex(subs.map { it.name }, null, m.preferredSubLang)
                     val subFile = if (subIdx in subs.indices) subs[subIdx] else null

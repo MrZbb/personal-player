@@ -48,6 +48,26 @@ fun LibrarySettings(m: PlayerModel) {
         }
         HorizontalDivider(color = Line)
         Row(
+            Modifier.fillMaxWidth()
+                .clickable {
+                    m.discovery.shelf = Shelf.LISTS
+                    m.nav(Page.Discover)
+                }
+                .padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(I.AutoAwesome, null, tint = Mint)
+            Label(
+                "智能片单",
+                17,
+                bold = true,
+                modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+            )
+            Label("${m.discovery.lists.size} 个", 15, Dim)
+            Icon(I.ChevronRight, null, tint = Dim)
+        }
+        HorizontalDivider(color = Line)
+        Row(
             Modifier.fillMaxWidth().padding(start = 18.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

@@ -40,20 +40,14 @@ private val davHttp =
         )
         .build()
 
-private data class DavRange(val response: Response, val end: Long, val length: Long)
+private data class MediaRange(val response: Response, val end: Long, val length: Long)
 
 private const val REQUEST_PROPS =
     """<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>"""
 
 internal class DavShare(private val source: Source, password: CharArray) : Share(source) {
-    private val client =
-        if (source.domain == "https") davHttps
-        else {
-            // Check numeric hosts too, even if the HTTP stack skips its DNS callback.
-            lanAddresses(source.host)
-            davHttp
-        }
+    private val client = mediaHttp(source)
     private val auth =
         if (source.user.isEmpty()) null
         else Credentials.basic(source.user, String(password), Charsets.UTF_8)
@@ -102,62 +96,72 @@ internal class DavShare(private val source: Source, password: CharArray) : Share
 
     override fun openFile(path: String): ShareFile {
         val url = url(path)
-        fun range(at: Long): DavRange {
-            val request = request(url).header("Range", "bytes=$at-").build()
-            val reply = send(request)
-            val parts =
-                CONTENT_RANGE.matchEntire(reply.header("Content-Range").orEmpty())?.groupValues
-            val start = parts?.get(1)?.toLongOrNull()
-            val end = parts?.get(2)?.toLongOrNull()
-            val total = parts?.get(3)?.toLongOrNull()
-            if (
-                reply.code != 206 ||
-                    start != at ||
-                    end == null ||
-                    total == null ||
-                    end !in at until total ||
-                    reply.body == null ||
-                    reply.header("Content-Encoding", "identity") != "identity"
-            ) {
-                reply.close()
-                throw SourceProblem("WebDAV 服务器不支持按位置读取，请开启 HTTP Range")
-            }
-            return DavRange(reply, end, total)
+        return rangedFile("WebDAV") { at ->
+            send(request(url).header("Range", "bytes=$at-").build())
         }
-        val first = range(0)
-        return object : ShareFile(first.length) {
-            var response = first.response
-            var end = first.end
-            var position = 0L
-
-            override fun readAt(buffer: ByteArray, at: Long, offset: Int, size: Int): Int {
-                if (at != position || at > end) {
-                    response.close()
-                    val next = range(at)
-                    response = next.response
-                    if (next.length != length) {
-                        response.close()
-                        throw IOException("File changed")
-                    }
-                    position = at
-                    end = next.end
-                }
-                val count =
-                    response.body!!
-                        .byteStream()
-                        .readBlock(buffer, offset, minOf(size.toLong(), end - at + 1).toInt())
-                position += count
-                return count
-            }
-
-            override fun close() = response.close()
-        }
-    }
-
-    private companion object {
-        val CONTENT_RANGE = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
     }
 }
+
+internal fun mediaHttp(source: Source): OkHttpClient =
+    if (source.domain == "https") davHttps
+    else {
+        // Check numeric hosts too, even if the HTTP stack skips its DNS callback.
+        lanAddresses(source.host)
+        davHttp
+    }
+
+internal fun rangedFile(label: String, sendRange: (Long) -> Response): ShareFile {
+    fun range(at: Long): MediaRange {
+        val reply = sendRange(at)
+        val parts = CONTENT_RANGE.matchEntire(reply.header("Content-Range").orEmpty())?.groupValues
+        val start = parts?.get(1)?.toLongOrNull()
+        val end = parts?.get(2)?.toLongOrNull()
+        val total = parts?.get(3)?.toLongOrNull()
+        if (
+            reply.code != 206 ||
+                start != at ||
+                end == null ||
+                total == null ||
+                end !in at until total ||
+                reply.body == null ||
+                reply.header("Content-Encoding", "identity") != "identity"
+        ) {
+            reply.close()
+            throw SourceProblem("$label 服务器不支持按位置读取，请开启 HTTP Range")
+        }
+        return MediaRange(reply, end, total)
+    }
+    val first = range(0)
+    return object : ShareFile(first.length) {
+        var response = first.response
+        var end = first.end
+        var position = 0L
+
+        override fun readAt(buffer: ByteArray, at: Long, offset: Int, size: Int): Int {
+            if (at != position || at > end) {
+                response.close()
+                val next = range(at)
+                response = next.response
+                if (next.length != length) {
+                    response.close()
+                    throw IOException("File changed")
+                }
+                position = at
+                end = next.end
+            }
+            val count =
+                response.body!!
+                    .byteStream()
+                    .readBlock(buffer, offset, minOf(size.toLong(), end - at + 1).toInt())
+            position += count
+            return count
+        }
+
+        override fun close() = response.close()
+    }
+}
+
+private val CONTENT_RANGE = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
 
 internal fun InputStream.readBlock(buffer: ByteArray, offset: Int, size: Int): Int {
     var done = 0

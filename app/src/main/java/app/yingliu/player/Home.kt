@@ -84,7 +84,7 @@ fun Welcome(m: PlayerModel) {
             bold = true,
         )
         Label(
-            if (m.sources.isEmpty()) "连接 NAS、电脑或本地文件夹，\n直接播放，自动记住进度。" else "在文件页打开视频，或扫描目录生成影视库。",
+            if (m.sources.isEmpty()) "连接 Emby、NAS 或本地文件夹，\n直接播放，自动记住进度。" else "在文件页打开视频，或扫描目录生成影视库。",
             16,
             Dim,
             modifier = Modifier.padding(top = 10.dp, bottom = 26.dp),
@@ -119,7 +119,7 @@ fun Welcome(m: PlayerModel) {
 
 @Composable
 fun Home(m: PlayerModel) {
-    val library = m.tools.publicLibrary
+    val library = m.tools.browsingLibrary
     val videos = remember(library) { library.filter { !it.folder && !it.hidden } }
     if (videos.isEmpty()) {
         Welcome(m)
@@ -348,7 +348,7 @@ fun Home(m: PlayerModel) {
                     else
                         itemsIndexed(picks) { i, e ->
                             FolderTile(
-                                e.name,
+                                e.display,
                                 m.sources.find { it.id == e.source }?.name.orEmpty(),
                                 i,
                                 Modifier.width(dirWidth),
@@ -445,7 +445,7 @@ internal fun Clip(
         }
         Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Label(
-                if (file) e.name else e.shortTitle(group),
+                if (file && m.sources.none { it.id == e.source && it.kind == SourceKind.EMBY }) e.name else e.shortTitle(group),
                 if (poster) 15 else 16,
                 bold = true,
                 modifier = Modifier.weight(1f).padding(vertical = 3.dp),

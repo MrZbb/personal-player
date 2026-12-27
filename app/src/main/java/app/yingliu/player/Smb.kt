@@ -128,6 +128,7 @@ abstract class Share(private val location: Source) : Closeable {
                     when (source.kind) {
                         SourceKind.SMB -> SmbShare.connect(source, password)
                         SourceKind.DAV -> DavShare(source, password)
+                        SourceKind.EMBY -> EmbyShare(source, password)
                         SourceKind.FTP -> FtpShare(source, password)
                         SourceKind.NFS -> NfsShare(source)
                         SourceKind.LOCAL -> LocalShare(resolver, source)
@@ -770,53 +771,51 @@ internal fun subtitleCacheName(video: String, sub: String, index: Int): String {
     return subtitleCacheNameFromPath(video, sub, index)
 }
 
+/** Build once per folder. Only traverse the permitted subtitle directories. */
+internal class SubtitleIndex(
+    siblings: List<Entry>, only: Entry? = null, list: (Entry) -> List<Entry>
+) {
+    private val videos = siblings.filter { !it.folder && it.name.ext() in movieExt }
+    private val local = subtitles(siblings)
+    private val shared = mutableListOf<Entry>()
+    private val byStem = mutableMapOf<String,MutableList<Entry>>()
+
+    init {
+        val stems = if (only!=null) setOf(only.name.stem().lowercase()) else videos.mapTo(hashSetOf()) { it.name.stem().lowercase() }
+        siblings.filter { it.folder && isSubtitleSubdir(it.name) }.sortedBy { it.name }.forEach { dir ->
+            val children=list(dir)
+            shared.addAll(subtitles(children))
+            for (child in children) {
+                if (!child.folder || child.name.lowercase() !in stems) continue
+                byStem.getOrPut(child.name.lowercase()) { mutableListOf() }.addAll(subtitles(list(child)))
+            }
+        }
+    }
+
+    private fun subtitles(entries:List<Entry>) = entries.filter { !it.folder && it.size in 1..8_388_608 && it.name.ext() in subExt }.sortedBy {it.name}
+
+    fun forVideo(video: Entry) = (local.filter {isSidecar(video.name,it.name)} +
+        shared.filter {videos.size<=1 || isSidecar(video.name,it.name)} +
+        byStem[video.name.stem().lowercase()].orEmpty()).distinctBy {it.path}.take(12)
+}
+
 fun loadSubtitles(
     dir: File,
     db: LibraryDb,
     source: Source,
     item: Entry,
     encoding: SubtitleEncoding = SubtitleEncoding.AUTO,
+    allowFolder: (String) -> Boolean,
 ): List<File> {
     if (item.name.ext() == "iso") return emptyList()
     return Share.connect(source, db.password(source)).use { share ->
+        if (share is EmbyShare) return@use share.subtitles(item,dir,encoding)
         val folder = parent(item.path)
         val siblings = share.list(folder)
-        val singleVideo = siblings.count { !it.folder && it.name.ext() in movieExt } <= 1
-        val candidates = mutableListOf<Entry>()
-        siblings
-            .filter { !it.folder && it.size in 1..8_388_608 && isSidecar(item.name, it.name) }
-            .sortedBy { it.name }
-            .forEach(candidates::add)
-        // Also scan standard subtitle subdirectories (Subs/, Subtitles/, 字幕/).
-        val videoStem = item.name.stem()
-        siblings
-            .filter { it.folder && isSubtitleSubdir(it.name) }
-            .sortedBy { it.name }
-            .forEach { subDir ->
-                val subChildren = runCatching { share.list(subDir.path) }.getOrDefault(emptyList())
-                subChildren
-                    .filter {
-                        !it.folder &&
-                            it.size in 1..8_388_608 &&
-                            it.name.ext() in subExt &&
-                            (singleVideo || isSidecar(item.name, it.name))
-                    }
-                    .sortedBy { it.name }
-                    .forEach(candidates::add)
-                // Scene layout: Subs/<VideoStem>/*.srt
-                subChildren
-                    .filter { it.folder && it.name.equals(videoStem, ignoreCase = true) }
-                    .forEach { nested ->
-                        runCatching { share.list(nested.path) }
-                            .getOrDefault(emptyList())
-                            .filter { !it.folder && it.size in 1..8_388_608 && it.name.ext() in subExt }
-                            .sortedBy { it.name }
-                            .forEach(candidates::add)
-                    }
-            }
-        candidates
-            .distinctBy { it.path }
-            .take(12)
+        SubtitleIndex(siblings, item) { dir ->
+            if (allowFolder(dir.path)) runCatching { share.list(dir.path) }.getOrDefault(emptyList())
+            else emptyList()
+        }.forVideo(item)
             .mapIndexedNotNull { i, sub ->
                 runCatching {
                         val raw = share.small(sub, 8_388_608)

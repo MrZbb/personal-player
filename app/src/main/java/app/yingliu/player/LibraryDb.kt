@@ -75,7 +75,7 @@ internal object Vault {
     }
 }
 
-class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
+class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 3) {
     init {
         setWriteAheadLoggingEnabled(true)
     }
@@ -98,10 +98,12 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
         )
         db.execSQL("CREATE INDEX folders ON library(source,parent)")
         addVersionTwo(db)
+        addVersionThree(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) addVersionTwo(db)
+        if (oldVersion < 3) addVersionThree(db)
     }
 
     private fun addVersionTwo(db: SQLiteDatabase) {
@@ -121,6 +123,27 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
             """CREATE TABLE scans(source TEXT REFERENCES sources(id) ON DELETE CASCADE,
             path TEXT, signature TEXT, PRIMARY KEY(source,path))"""
         )
+    }
+
+    private fun addVersionThree(db: SQLiteDatabase) {
+        for (col in
+            listOf(
+                "code",
+                "originalTitle",
+                "ratingSource",
+                "actors",
+                "directors",
+                "genres",
+                "studios",
+                "collectionName",
+                "onlineFilm",
+            )) db.execSQL("ALTER TABLE library ADD COLUMN $col TEXT NOT NULL DEFAULT ''")
+        for (col in listOf("releaseYear", "minutes", "subtitleType", "addedAt", "embeddedSubs")) db
+            .execSQL("ALTER TABLE library ADD COLUMN $col INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE library ADD COLUMN filmRating REAL NOT NULL DEFAULT 0")
+        // Old builds only recorded file modification, not the time a film entered this library.
+        // Clear scan fingerprints, never playback or credentials. Next incremental scan backfills.
+        db.execSQL("DELETE FROM scans")
     }
 
     fun sources() =
@@ -181,6 +204,30 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
         writableDatabase.delete("sources", "id=?", arrayOf(source.id))
     }
 
+    private fun Cursor.movieInfo(online: Boolean): FilmInfo {
+        fun string(column: String) = getString(getColumnIndexOrThrow(column))
+        fun many(column: String) = string(column).split('\n').filter { it.isNotBlank() }
+        val local =
+            FilmInfo(
+                code = string("code"),
+                original = string("originalTitle"),
+                year = getInt(getColumnIndexOrThrow("releaseYear")),
+                rating = getDouble(getColumnIndexOrThrow("filmRating")),
+                ratingSource = string("ratingSource"),
+                minutes = getInt(getColumnIndexOrThrow("minutes")),
+                actors = FilmInfo.actors(string("actors")),
+                directors = many("directors"),
+                genres = many("genres"),
+                studios = many("studios"),
+                collection = string("collectionName"),
+                subtitles =
+                    Subtitles.entries.getOrNull(getInt(getColumnIndexOrThrow("subtitleType")))
+                        ?: Subtitles.UNKNOWN,
+            )
+        val extra = string("onlineFilm")
+        return if (online && extra.isNotEmpty()) local.supplement(FilmInfo.online(extra)) else local
+    }
+
     private fun Cursor.item(online: Boolean = true) =
         Entry(
             getString(0),
@@ -202,6 +249,10 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
             },
             getString(15).ifEmpty { if (online) getString(21) else "" },
             getInt(16) != 0,
+            movieInfo(online),
+            getLong(getColumnIndexOrThrow("addedAt")),
+            Subtitles.entries.getOrNull(getInt(getColumnIndexOrThrow("embeddedSubs")))
+                ?: Subtitles.UNKNOWN,
         )
 
     fun entries() =
@@ -226,7 +277,7 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
     fun registerDownload(e: Entry) {
         writableDatabase.execSQL(
             "INSERT OR REPLACE INTO downloads VALUES(?,?,?,?)",
-            arrayOf(e.source, e.path, e.size, e.modified),
+            arrayOf<Any>(e.source, e.path, e.size, e.modified),
         )
     }
 
@@ -271,13 +322,14 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
         try {
             for (e in items) {
                 db.execSQL(
-                    """UPDATE library SET onlineTitle=?,onlinePlot=?,onlinePoster=?,onlineBackdrop=?
+                    """UPDATE library SET onlineTitle=?,onlinePlot=?,onlinePoster=?,onlineBackdrop=?,onlineFilm=?
                   WHERE source=? AND path=? AND modified=? AND size=? AND hidden=0""",
-                    arrayOf(
+                    arrayOf<Any>(
                         e.episodeInfo()?.let { info.title + " · " + it.label } ?: info.title,
                         info.plot,
                         info.poster,
                         info.backdrop,
+                        info.film.onlineData(),
                         e.source,
                         e.path,
                         e.modified,
@@ -297,6 +349,7 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
         directory: String,
         files: List<Entry>,
         signature: String = directorySignature(files),
+        readAt: Long = System.currentTimeMillis(),
     ) {
         val db = writableDatabase
         db.beginTransaction()
@@ -311,6 +364,7 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
                 "UPDATE library SET hidden=1 WHERE source=? AND parent=?",
                 arrayOf(source.id, directory),
             )
+            val now = System.currentTimeMillis()
             for (item in files) {
                 if (!item.folder && item.name.ext() !in movieExt) continue
                 val values =
@@ -322,13 +376,18 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
                         put("size", item.size)
                         put("modified", item.modified)
                         put("hidden", 0)
+                        if (source.kind == SourceKind.EMBY) filmData(item)
                     }
-                db.execSQL(
-                    """UPDATE library SET artwork='',poster='',title='',description='',duration=0,
+                if (source.kind != SourceKind.EMBY)
+                    db.execSQL(
+                        """UPDATE library SET artwork='',poster='',title='',description='',duration=0,
                     progress=0,watched=0,progressAt=0,width=0,height=0,
+                    code='',originalTitle='',releaseYear=0,minutes=0,filmRating=0,ratingSource='',
+                    actors='',directors='',genres='',studios='',collectionName='',onlineFilm='',
+                    subtitleType=0,embeddedSubs=0,addedAt=?,
                     onlineTitle='',onlinePlot='',onlinePoster='',onlineBackdrop='' WHERE source=? AND path=? AND (modified<>? OR size<>?)""",
-                    arrayOf<Any>(source.id, item.path, item.modified, item.size),
-                )
+                        arrayOf<Any>(now, source.id, item.path, item.modified, item.size),
+                    )
                 if (
                     db.update(
                         "library",
@@ -337,7 +396,23 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
                         arrayOf(source.id, item.path),
                     ) == 0
                 )
-                    db.insertOrThrow("library", null, values)
+                    db.insertOrThrow(
+                        "library",
+                        null,
+                        values.apply { put("addedAt", item.addedAt.takeIf { it > 0 } ?: now) },
+                    )
+                if (source.kind == SourceKind.EMBY) {
+                    // For Emby, positive timestamps are pending writes. A negative timestamp is
+                    // the last acknowledgment. Do not apply a page fetched before that write.
+                    db.execSQL(
+                        "UPDATE library SET watched=?,progress=? WHERE source=? AND path=? AND progressAt<=0 AND -progressAt<?",
+                        arrayOf<Any>(item.watched, item.progress, source.id, item.path, readAt),
+                    )
+                    db.execSQL(
+                        "UPDATE library SET favorite=? WHERE source=? AND path=? AND favoriteAt<=0 AND -favoriteAt<?",
+                        arrayOf<Any>(if (item.favorite) 1 else 0, source.id, item.path, readAt),
+                    )
+                }
             }
             // Ignore descendants of removed folders in the library, while retaining watch history.
             db.rawQuery(
@@ -413,17 +488,31 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
         return removed
     }
 
+    private fun ContentValues.filmData(e: Entry) {
+        put("title", e.title)
+        put("description", e.description)
+        put("artwork", e.artwork)
+        put("poster", e.poster)
+        if (e.duration > 0) put("duration", e.duration)
+        put("width", e.width)
+        put("height", e.height)
+        put("code", e.film.code)
+        put("originalTitle", e.film.original)
+        put("releaseYear", e.film.year)
+        put("minutes", e.film.minutes)
+        put("filmRating", e.film.rating)
+        put("ratingSource", e.film.ratingSource)
+        put("actors", e.film.actorData())
+        put("directors", e.film.directors.joinToString("\n"))
+        put("genres", e.film.genres.joinToString("\n"))
+        put("studios", e.film.studios.joinToString("\n"))
+        put("collectionName", e.film.collection)
+        put("subtitleType", e.film.subtitles.ordinal)
+        put("embeddedSubs", e.embeddedSubs.ordinal)
+    }
+
     fun metadata(e: Entry, signature: String) {
-        val values =
-            ContentValues().apply {
-                put("title", e.title)
-                put("description", e.description)
-                put("artwork", e.artwork)
-                put("poster", e.poster)
-                if (e.duration > 0) put("duration", e.duration)
-                put("width", e.width)
-                put("height", e.height)
-            }
+        val values = ContentValues().apply { filmData(e) }
         val written =
             writableDatabase.update(
                 "library",
@@ -440,15 +529,15 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
 
     fun favorite(e: Entry) {
         writableDatabase.execSQL(
-            "UPDATE library SET favorite=1-favorite,favoriteAt=? WHERE source=? AND path=?",
-            arrayOf(System.currentTimeMillis(), e.source, e.path),
+            "UPDATE library SET favorite=1-favorite,favoriteAt=MAX(?,favoriteAt+1) WHERE source=? AND path=?",
+            arrayOf<Any>(System.currentTimeMillis(), e.source, e.path),
         )
     }
 
     fun remember(e: Entry, time: Long, duration: Long) {
         val stamp = System.currentTimeMillis()
         writableDatabase.execSQL(
-            """UPDATE library SET progress=?, watched=?, progressAt=?, duration=CASE WHEN ?>0 THEN ? ELSE duration END
+            """UPDATE library SET progress=?, watched=?, progressAt=MAX(?,progressAt+1), duration=CASE WHEN ?>0 THEN ? ELSE duration END
             WHERE source=? AND path=? AND size=? AND modified=?""",
             arrayOf<Any>(
                 time,
@@ -464,9 +553,45 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 2) {
         )
     }
 
+    internal data class EmbyUpdate(val item: Entry, val progressAt: Long, val favoriteAt: Long)
+
+    internal fun pendingEmby(source: Source): List<EmbyUpdate> {
+        require(source.kind == SourceKind.EMBY)
+        return readableDatabase
+            .rawQuery(
+                "SELECT * FROM library WHERE source=? AND hidden=0 AND (progressAt>0 OR favoriteAt>0)",
+                arrayOf(source.id),
+            )
+            .use { c ->
+                buildList {
+                    while (c.moveToNext()) add(
+                        EmbyUpdate(
+                            c.item(),
+                            c.getLong(c.getColumnIndexOrThrow("progressAt")),
+                            c.getLong(c.getColumnIndexOrThrow("favoriteAt")),
+                        )
+                    )
+                }
+            }
+    }
+
+    internal fun acknowledge(update: EmbyUpdate, favorite: Boolean) {
+        val column = if (favorite) "favoriteAt" else "progressAt"
+        val expected = if (favorite) update.favoriteAt else update.progressAt
+        writableDatabase.execSQL(
+            "UPDATE library SET $column=? WHERE source=? AND path=? AND $column=?",
+            arrayOf<Any>(
+                -System.currentTimeMillis(),
+                update.item.source,
+                update.item.path,
+                expected,
+            ),
+        )
+    }
+
     fun clearHistory() {
         writableDatabase.execSQL(
-            "UPDATE library SET progress=0,watched=0,progressAt=? WHERE watched>0",
+            "UPDATE library SET progress=0,watched=0,progressAt=CASE WHEN source IN (SELECT id FROM sources WHERE kind='EMBY') THEN 0 ELSE ? END WHERE watched>0",
             arrayOf(System.currentTimeMillis()),
         )
     }

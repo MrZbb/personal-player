@@ -223,6 +223,7 @@ private fun LibraryDb.localStates(
             buildList {
                 while (c.moveToNext()) {
                     val source = sources[c.getString(0)] ?: continue
+                    if (source.kind == SourceKind.EMBY) continue // Emby has its own account state.
                     val item = items["${source.id}:${c.getString(1)}"] ?: continue
                     if (item.size != c.getLong(8)) continue
                     add(

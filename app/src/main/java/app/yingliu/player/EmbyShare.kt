@@ -1,0 +1,403 @@
+package app.yingliu.player
+
+import java.io.File
+import java.io.IOException
+import java.time.Instant
+import java.util.Locale
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import org.json.JSONArray
+import org.json.JSONObject
+
+private val idPattern = Regex("[a-zA-Z0-9_-]{1,128}")
+
+private fun checkedId(value: String): String =
+    value.takeIf { idPattern.matches(it) } ?: throw SourceProblem("Emby 返回了无效的项目编号")
+
+private fun JSONArray?.objects(): List<JSONObject> =
+    if (this == null) emptyList() else List(length()) { getJSONObject(it) }
+
+private fun JSONObject.text(key: String) = if (isNull(key)) "" else optString(key).trim()
+
+private fun JSONObject.date(key: String) =
+    runCatching { Instant.parse(text(key)).toEpochMilli() }.getOrDefault(0L)
+
+private fun JSONObject.millis(key: String) = (optLong(key, 0) / 10000).coerceIn(0, 31_536_000_000L)
+
+private fun JSONObject.named(key: String) =
+    optJSONArray(key).objects().map { it.text("Name") }.filter { it.isNotBlank() }
+
+internal fun embyItemId(path: String): String =
+    checkedId(path.substringAfterLast('/').stem().substringAfterLast(" · "))
+
+private fun embyImage(source: String, item: String, type: String, tag: String): String =
+    if (tag.isBlank() || !idPattern.matches(item)) ""
+    else "$source-emby-$type-$item-${identifier(tag).take(16)}.jpg"
+
+internal fun embyEntry(source: String, library: String, data: JSONObject): Entry {
+    val id = checkedId(data.text("Id"))
+    val user = data.optJSONObject("UserData") ?: JSONObject()
+    val videoStreams = data.optJSONArray("MediaStreams").objects()
+    val picture = videoStreams.firstOrNull { it.text("Type") == "Video" }
+    val duration = data.millis("RunTimeTicks")
+    val played = user.optBoolean("Played")
+    val position = if (played && duration > 0) duration else user.millis("PlaybackPositionTicks")
+    val created = data.date("DateCreated")
+    val container = data.text("Container").substringBefore(',').lowercase(Locale.ROOT)
+    val extension = container.takeIf { it in movieExt } ?: "mp4"
+    val people = data.optJSONArray("People").objects()
+    val tags = data.named("TagItems") + data.optJSONArray("Tags").strings()
+    fun tag(prefix: String) =
+        tags.firstOrNull { it.startsWith(prefix) }?.removePrefix(prefix).orEmpty()
+    val series = data.text("SeriesName").replace(Regex("[/\\\\\\p{Cntrl}]"), " ").take(150)
+    val episode =
+        if (data.text("Type") == "Episode" && series.isNotEmpty() && data.has("IndexNumber"))
+            "$series S${data.optInt("ParentIndexNumber",1)}E${data.optInt("IndexNumber")} · "
+        else ""
+    val title = data.text("Name").ifBlank { "视频 $id" }
+    val poster =
+        embyImage(source, id, "p", data.optJSONObject("ImageTags")?.text("Primary").orEmpty())
+    val backdrop =
+        embyImage(source, id, "b", data.optJSONArray("BackdropImageTags")?.optString(0).orEmpty())
+    val tracks = videoStreams.filter { it.text("Type") == "Subtitle" }
+    val subtitles =
+        tracks
+            .fold(if (picture == null) Subtitles.UNKNOWN else Subtitles.NONE) { state, track ->
+                state.merge(
+                    subtitleLanguage(track.text("Language") + " " + track.text("DisplayTitle"))
+                )
+            }
+            .merge(Entry(source, "$title.$extension").externalSubtitles(emptyList()))
+    val rating = normalizedRating(data.optDouble("CommunityRating", 0.0), 10.0)
+    return Entry(
+        source = source,
+        path = "${checkedId(library)}/$episode$id.$extension",
+        size = data.optLong("Size", 0).coerceAtLeast(0),
+        modified = created,
+        title = title,
+        description = data.text("Overview"),
+        duration = duration,
+        width = picture?.optInt("Width") ?: 0,
+        height = picture?.optInt("Height") ?: 0,
+        progress = position,
+        watched = if (position > 0 || played) user.date("LastPlayedDate").coerceAtLeast(1) else 0,
+        favorite = user.optBoolean("IsFavorite"),
+        poster = poster,
+        artwork = backdrop.ifEmpty { poster },
+        addedAt = created,
+        embeddedSubs = subtitles,
+        film =
+            FilmInfo(
+                code = tag("编号 · "),
+                original = data.text("OriginalTitle"),
+                year = data.optInt("ProductionYear"),
+                rating = rating,
+                ratingSource =
+                    if (rating <= 0) "" else if ("评分 · JavDB" in tags) "JavDB" else "Emby",
+                minutes = (duration / 60000).toInt(),
+                actors =
+                    people
+                        .filter { it.text("Type") == "Actor" && it.text("Name").isNotEmpty() }
+                        .map {
+                            Performer(
+                                it.text("Name"),
+                                embyImage(source, it.text("Id"), "a", it.text("PrimaryImageTag")),
+                            )
+                        },
+                directors = people.filter { it.text("Type") == "Director" }.map { it.text("Name") },
+                genres = data.optJSONArray("Genres").strings().ifEmpty { data.named("GenreItems") },
+                studios = data.named("Studios"),
+                collection = tag("系列 · ").ifBlank { data.text("CollectionName") },
+                subtitles = subtitles,
+            ),
+    )
+}
+
+/**
+ * Only API paths constructed here may receive the token. Never follow a returned file or image URL.
+ */
+private class EmbyApi(private val source: Source, private val token: String = "") {
+    private val client = mediaHttp(source)
+    private val base =
+        HttpUrl.Builder()
+            .scheme(source.domain)
+            .host(source.host)
+            .port(source.port)
+            .apply {
+                source.share.split('/').filter(String::isNotEmpty).forEach(::addPathSegment)
+                addPathSegment("emby")
+            }
+            .build()
+
+    fun send(
+        path: String,
+        query: Map<String, String> = emptyMap(),
+        post: JSONObject? = null,
+        at: Long? = null,
+    ): Response {
+        val url =
+            base
+                .newBuilder()
+                .apply {
+                    path.split('/').forEach(::addPathSegment)
+                    query.forEach { (k, v) -> addQueryParameter(k, v) }
+                }
+                .build()
+        val req =
+            Request.Builder()
+                .url(url)
+                .apply {
+                    header(
+                        "X-Emby-Authorization",
+                        """MediaBrowser Client="Yingliu", Device="Android", DeviceId="${source.id}", Version="${BuildConfig.VERSION_NAME}" """
+                            .trim(),
+                    )
+                    if (token.isNotBlank()) header("X-Emby-Token", token)
+                    if (post != null)
+                        post(
+                            post
+                                .toString()
+                                .toRequestBody("application/json; charset=utf-8".toMediaType())
+                        )
+                    if (at != null) {
+                        header("Accept-Encoding", "identity")
+                        header("Range", "bytes=$at-")
+                    }
+                }
+                .build()
+        val reply = client.newCall(req).execute()
+        if (reply.isSuccessful) return reply
+        reply.close()
+        throw SourceProblem(
+            when (reply.code) {
+                401,
+                403 ->
+                    if (token.isEmpty()) "Emby 登录失败，请检查账号、密码和登录权限"
+                    else "Emby 登录已失效或没有权限，请在管理来源中重新输入密码"
+                404 -> "Emby 地址或项目不存在，请检查服务器地址并刷新片库"
+                in 300..399 -> "Emby 要求跳转，请直接填写最终的服务器地址"
+                else -> "Emby 请求失败（HTTP ${reply.code}）"
+            }
+        )
+    }
+
+    fun json(
+        path: String,
+        query: Map<String, String> = emptyMap(),
+        post: JSONObject? = null,
+    ): JSONObject =
+        send(path, query, post).use {
+            try {
+                JSONObject(it.limitedBytes(12L * 1024 * 1024).toString(Charsets.UTF_8))
+            } catch (e: Exception) {
+                throw SourceProblem("未收到有效的 Emby 数据，请检查地址和服务版本", e)
+            }
+        }
+}
+
+internal fun embyLogin(source: Source, password: String): String {
+    require(source.kind == SourceKind.EMBY && source.user.isNotBlank())
+    val result =
+        try {
+            EmbyApi(source)
+                .json(
+                    "Users/AuthenticateByName",
+                    post = JSONObject().put("Username", source.user).put("Pw", password),
+                )
+        } catch (e: SourceProblem) {
+            throw e
+        } catch (e: IOException) {
+            throw SourceProblem("无法连接 Emby，请检查服务器地址、网络和证书", e)
+        }
+    val id = checkedId(result.optJSONObject("User")?.text("Id").orEmpty())
+    val token = result.text("AccessToken")
+    if (token.isBlank() || token.any { it.code !in 33..126 })
+        throw SourceProblem("Emby 没有返回有效的登录凭据")
+    return JSONObject().put("uid", id).put("token", token).toString()
+}
+
+internal class EmbyShare(private val source: Source, session: CharArray) : Share(source) {
+    private val uid: String
+    private val api: EmbyApi
+
+    init {
+        val saved = JSONObject(String(session))
+        uid = checkedId(saved.getString("uid"))
+        api = EmbyApi(source, saved.getString("token").also { require(it.isNotBlank()) })
+    }
+
+    override fun listFiles(path: String): List<Entry> {
+        if (path.isEmpty()) {
+            val views = api.json("Users/$uid/Views").getJSONArray("Items").objects()
+            return views
+                .filter {
+                    it.text("CollectionType").lowercase() !in
+                        setOf(
+                            "music",
+                            "books",
+                            "photos",
+                            "playlists",
+                            "boxsets",
+                            "livetv",
+                            "channels",
+                            "audiobooks",
+                        )
+                }
+                .map { item ->
+                    val id = checkedId(item.text("Id"))
+                    Entry(
+                        source.id,
+                        id,
+                        folder = true,
+                        title = item.text("Name").ifBlank { "媒体库 $id" },
+                        favorite = item.optJSONObject("UserData")?.optBoolean("IsFavorite") == true,
+                    )
+                }
+                .distinctBy { it.path }
+        }
+        val result = linkedMapOf<String, Entry>()
+        var start = 0
+        val params =
+            mapOf(
+                "ParentId" to checkedId(path),
+                "Recursive" to "true",
+                "IncludeItemTypes" to "Movie,Episode,Video,MusicVideo",
+                "Fields" to
+                    "CommunityRating,Overview,Studios,People,Genres,Tags,OriginalTitle,DateCreated,ProductionYear,MediaStreams,Size,SeriesName,ParentIndexNumber,UserData,UserDataLastPlayedDate",
+                "EnableUserData" to "true",
+                "SortBy" to "DateCreated,SortName",
+                "SortOrder" to "Descending",
+                "Limit" to "100",
+            )
+        do {
+            val page = api.json("Users/$uid/Items", params + ("StartIndex" to start.toString()))
+            val rows = page.getJSONArray("Items").objects()
+            val total = page.optInt("TotalRecordCount", start + rows.size)
+            val before = result.size
+            for (row in rows) {
+                val entry = embyEntry(source.id, path, row)
+                result[entry.path] = entry
+            }
+            start += rows.size
+            if (start >= total) {
+                if (result.size != start) throw SourceProblem("Emby 片库在读取时发生变化，请刷新重试")
+                break
+            }
+            if (result.size == before || start > 100000) throw SourceProblem("Emby 分页不完整，已保留原有片库")
+        } while (true)
+        return result.values.toList()
+    }
+
+    override fun openFile(path: String): ShareFile {
+        val id = embyItemId(path)
+        return rangedFile("Emby") { at ->
+            api.send("Videos/$id/stream", mapOf("Static" to "true"), at = at)
+        }
+    }
+
+    fun image(name: String): ByteArray {
+        require(name.startsWith("${source.id}-emby-"))
+        val match =
+            Regex("""([pba])-([a-zA-Z0-9_-]{1,128})-[a-f0-9]{16}\.jpg""")
+                .matchEntire(name.removePrefix("${source.id}-emby-")) ?: throw IOException()
+        val kind = match.groupValues[1]
+        val id = checkedId(match.groupValues[2])
+        val type = if (kind == "b") "Backdrop/0" else "Primary"
+        val width =
+            when (kind) {
+                "b" -> 1280
+                "p" -> 640
+                else -> 180
+            }
+        return api.send(
+                "Items/$id/Images/$type",
+                mapOf("MaxWidth" to width.toString(), "Format" to "jpg", "Quality" to "85"),
+            )
+            .use {
+                if (it.header("Content-Type")?.startsWith("image/") != true) throw IOException()
+                it.limitedBytes(6L * 1024 * 1024)
+            }
+    }
+
+    fun subtitles(item: Entry, dir: File, encoding: SubtitleEncoding): List<File> {
+        if (item.embeddedSubs == Subtitles.NONE) return emptyList()
+        val id = embyItemId(item.path)
+        val media =
+            api.json("Users/$uid/Items/$id").optJSONArray("MediaSources")?.optJSONObject(0)
+                ?: return emptyList()
+        val mediaId = checkedId(media.text("Id"))
+        return media
+            .optJSONArray("MediaStreams")
+            .objects()
+            .filter {
+                it.optBoolean("IsExternal") &&
+                    it.text("Type") == "Subtitle" &&
+                    it.optInt("Index", -1) >= 0
+            }
+            .take(12)
+            .mapIndexedNotNull { i, track ->
+                runCatching {
+                        val index = track.getInt("Index")
+                        val ext = track.text("Codec").lowercase().takeIf { it in subExt } ?: "srt"
+                        val lang =
+                            track
+                                .text("Language")
+                                .filter { it.isLetterOrDigit() || it == '-' }
+                                .take(16)
+                        val raw =
+                            api.send("Videos/$id/$mediaId/Subtitles/$index/Stream.$ext").use {
+                                it.limitedBytes(8388608)
+                            }
+                        File(dir, "emby-$i.$lang.$ext").apply {
+                            writeBytes(decodeSubtitleBytes(raw, encoding))
+                        }
+                    }
+                    .getOrNull()
+            }
+    }
+
+    fun setFavorite(item: Entry, enabled: Boolean) {
+        val suffix = if (enabled) "" else "/Delete"
+        api.send("Users/$uid/FavoriteItems/${embyItemId(item.path)}$suffix", post = JSONObject())
+            .close()
+    }
+
+    fun setProgress(item: Entry, position: Long, duration: Long, updated: Long) {
+        val done = duration > 0 && position >= duration
+        val body =
+            JSONObject()
+                .put("Played", done)
+                .put(
+                    "PlaybackPositionTicks",
+                    if (done) 0L else position.coerceIn(0L, 31_536_000_000L) * 10000,
+                )
+                .put("LastPlayedDate", Instant.ofEpochMilli(updated).toString())
+        api.send("Users/$uid/Items/${embyItemId(item.path)}/UserData", post = body).close()
+    }
+
+    fun logout() {
+        api.send("Sessions/Logout", post = JSONObject()).close()
+    }
+}
+
+// Keep files, playlists and history intact. Collapse only known duplicate records in browse pages.
+internal fun preferEmby(items: List<Entry>, sources: Map<String, Source>): List<Entry> {
+    if (sources.values.none { it.kind == SourceKind.EMBY }) return items
+    fun identity(item: Entry, kind: SourceKind): Triple<String, String, Long>? {
+        val source = sources[item.source] ?: return null
+        if (
+            source.kind != kind ||
+                item.hidden ||
+                item.folder ||
+                item.size <= 0 ||
+                item.film.code.isBlank()
+        )
+            return null
+        return Triple(source.host.lowercase(), item.film.code.uppercase(), item.size)
+    }
+    val inEmby = items.mapNotNull { identity(it, SourceKind.EMBY) }.toHashSet()
+    return items.filterNot { identity(it, SourceKind.DAV) in inEmby }
+}

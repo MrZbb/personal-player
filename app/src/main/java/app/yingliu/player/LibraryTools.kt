@@ -96,6 +96,7 @@ class LibraryTools(val m: PlayerModel) {
 
     private val sourceIndex by derivedStateOf { m.sources.associateBy { it.id } }
     val publicLibrary by derivedStateOf { publicEntries(m.allEntries) }
+    internal val browsingLibrary by derivedStateOf { preferEmby(publicLibrary, sourceIndex) }
 
     fun isPrivate(source: Source, path: String): Boolean {
         if (rules.isEmpty()) return false
@@ -167,6 +168,7 @@ class LibraryTools(val m: PlayerModel) {
             }
         preferences.edit { putStringSet("private", data) }
         rules = updated
+        m.discovery.open()
     }
 
     /**

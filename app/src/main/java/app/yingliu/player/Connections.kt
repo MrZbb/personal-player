@@ -485,7 +485,9 @@ fun SettingsPage(m: PlayerModel) {
     if (clear)
         Confirm(
             "清空播放记录？",
-            "所有视频的续播位置将一并清空，收藏会保留。" + if (m.sync.enabled) "清空操作也会同步到其他设备。" else "",
+            "本机的续播位置将清空，收藏会保留。" +
+                (if (m.sources.any { it.kind == SourceKind.EMBY }) "Emby 服务端记录保留，刷新时会重新读取。" else "") +
+                (if (m.sync.enabled) "清空操作也会同步到 WebDAV。" else ""),
             "清空",
             { clear = false },
         ) {

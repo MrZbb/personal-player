@@ -32,7 +32,14 @@ fun ExtraSourceOptions(m: PlayerModel) {
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        for (kind in listOf(SourceKind.LOCAL, SourceKind.DAV, SourceKind.FTP, SourceKind.NFS)) {
+        for (kind in
+            listOf(
+                SourceKind.EMBY,
+                SourceKind.DAV,
+                SourceKind.LOCAL,
+                SourceKind.FTP,
+                SourceKind.NFS,
+            )) {
             Row(
                 Modifier.clip(Round)
                     .background(Panel)
@@ -45,9 +52,10 @@ fun ExtraSourceOptions(m: PlayerModel) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (kind == SourceKind.LOCAL || kind == SourceKind.DAV) {
+                if (kind == SourceKind.LOCAL || kind == SourceKind.DAV || kind == SourceKind.EMBY) {
                     Icon(
-                        if (kind == SourceKind.LOCAL) I.Usb else I.Cloud,
+                        if (kind == SourceKind.LOCAL) I.Usb
+                        else if (kind == SourceKind.EMBY) I.VideoLibrary else I.Cloud,
                         null,
                         Modifier.size(18.dp),
                         tint = Mint,
@@ -75,6 +83,7 @@ private fun ExtraSourceDialog(m: PlayerModel, kind: SourceKind, close: () -> Uni
     var password by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf<Source?>(null) }
     val local = kind == SourceKind.LOCAL
+    val emby = kind == SourceKind.EMBY
     val picker =
         rememberLauncherForActivityResult(OpenDocumentTree()) { uri ->
             if (uri != null) {
@@ -144,6 +153,8 @@ private fun ExtraSourceDialog(m: PlayerModel, kind: SourceKind, close: () -> Uni
                 Label(
                     when (kind) {
                         SourceKind.LOCAL -> "从系统文件选择器中选择本机或 U 盘的文件夹。映流只保存该目录的读取权限。"
+                        SourceKind.EMBY ->
+                            "如 http://192.168.1.20:8096。登录后选择媒体库，原画播放，进度和收藏会与此账号同步。私密目录需在新来源中单独设置。"
                         SourceKind.DAV ->
                             "如 https://nas.example.com/dav/电影，支持基本认证。服务器需支持 HTTP Range。"
                         SourceKind.FTP -> "如 ftp://192.168.1.20/电影。使用局域网被动模式，服务器需支持 UTF-8 和断点读取。"
@@ -155,9 +166,13 @@ private fun ExtraSourceDialog(m: PlayerModel, kind: SourceKind, close: () -> Uni
                     lines = 5,
                 )
                 if (!local) {
-                    field("服务器地址和目录", address, KeyboardType.Uri) { address = it }
+                    field(if (emby) "Emby 服务器地址" else "服务器地址和目录", address, KeyboardType.Uri) {
+                        address = it
+                    }
                     if (kind != SourceKind.NFS) {
-                        field("用户名（可留空）", user, KeyboardType.Text) { user = it }
+                        field(if (emby) "用户名" else "用户名（可留空）", user, KeyboardType.Text) {
+                            user = it
+                        }
                         field("密码", password, KeyboardType.Password) { password = it }
                     }
                 }

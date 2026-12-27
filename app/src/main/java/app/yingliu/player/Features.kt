@@ -85,7 +85,7 @@ fun VideoActions(m: PlayerModel, e: Entry) {
         Modifier.horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        if (e.size > 0) {
+        if (e.size > 0 && m.sources.none { it.id == e.source && it.kind == SourceKind.EMBY }) {
             TextButton(
                 onClick = {
                     if (task == null) downloads.enqueue(e)
@@ -186,7 +186,12 @@ private fun ScanSettings(m: PlayerModel, close: () -> Unit) {
             val s = m.sources.find { it.id == key.substringBefore(':') } ?: return@mapNotNull null
             val path = key.substringAfter(':')
             if (m.tools.isPrivate(s, path)) null
-            else key to listOf(s.name, path).filter { it.isNotEmpty() }.joinToString("  /  ")
+            else {
+                val title = if (s.kind == SourceKind.EMBY && path.isNotBlank()) {
+                    m.entries.find { it.source == s.id && it.path == path }?.display ?: "媒体库"
+                } else path
+                key to listOf(s.name, title).filter { it.isNotEmpty() }.joinToString("  /  ")
+            }
         }
     AlertDialog(
         onDismissRequest = close,
@@ -208,7 +213,7 @@ private fun ScanSettings(m: PlayerModel, close: () -> Unit) {
                     )
                 }
                 Label(
-                    "在文件页完成「扫描入库」后，目录会出现在这里。每 15 分钟检查一次，播放时暂停。移除目录只停止检查，保留片库内容。",
+                    "打开过的 Emby 媒体库和完成「扫描入库」的目录会出现在这里。每 15 分钟检查一次，播放时暂停。移除目录只停止检查，保留片库内容。",
                     14,
                     Dim,
                     lines = 8,

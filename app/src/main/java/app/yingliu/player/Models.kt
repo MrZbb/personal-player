@@ -7,6 +7,7 @@ import java.util.UUID
 enum class SourceKind(val label: String) {
     SMB("SMB"),
     DAV("WebDAV"),
+    EMBY("Emby"),
     LOCAL("本地 / U 盘"),
     FTP("FTP"),
     NFS("NFS"),
@@ -226,6 +227,9 @@ data class Entry(
     val artwork: String = "",
     val poster: String = "",
     val hidden: Boolean = false,
+    val film: FilmInfo = FilmInfo(),
+    val addedAt: Long = 0,
+    val embeddedSubs: Subtitles = Subtitles.UNKNOWN,
 ) {
     val name
         get() = path.substringAfterLast('/')
@@ -294,13 +298,13 @@ enum class Sort(val label: String) {
     Longest("视频时长"),
 }
 
-fun List<Entry>.ordered(sort: Sort): List<Entry> {
+fun List<Entry>.ordered(sort: Sort, byTitle: Boolean = false): List<Entry> {
     val number = Regex("""\d+""")
     val keys = HashMap<Entry, String>()
     val byName =
         compareBy<Entry> { item ->
             keys.getOrPut(item) {
-                item.name.lowercase(Locale.ROOT).replace(number) { n -> n.value.padStart(12, '0') }
+                (if (byTitle) item.display else item.name).lowercase(Locale.ROOT).replace(number) { n -> n.value.padStart(12, '0') }
             }
         }
     val order =

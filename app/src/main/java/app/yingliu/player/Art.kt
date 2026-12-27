@@ -4,28 +4,48 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaDataSource
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
-import android.util.Xml
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
-import org.xmlpull.v1.XmlPullParser
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 fun readBitmap(bytes: ByteArray, max: Int = 1080): Bitmap? {
     val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, info)
     if (info.outWidth <= 0 || info.outHeight <= 0) return null
-    val options = BitmapFactory.Options()
+    val options = BitmapFactory.Options().apply { inSampleSize = 1 }
     while (maxOf(info.outWidth, info.outHeight) / options.inSampleSize > max * 1.5) options
         .inSampleSize *= 2
     return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
 }
 
-internal data class ArtFiles(val nfo: Entry?, val poster: Entry?, val backdrop: Entry?) {
-    fun signature(item: Entry) = directorySignature(listOfNotNull(item, nfo, poster, backdrop))
+internal data class ArtFiles(
+    val nfo: Entry?,
+    val poster: Entry?,
+    val backdrop: Entry?,
+    val supplement: Entry?,
+    val subtitles: List<Entry>,
+    val siblings: Map<String, Entry>,
+) {
+    fun signature(item: Entry): String {
+        val stem = item.name.stem().lowercase()
+        val faces =
+            if (nfo == null) emptyList() else (1..64).mapNotNull { siblings["$stem-actor-$it.jpg"] }
+        return directorySignature(
+            listOfNotNull(item, nfo, poster, backdrop, supplement) + subtitles + faces
+        )
+    }
 }
 
-internal fun Entry.artFiles(siblings: Map<String, Entry>, single: Boolean): ArtFiles {
+internal fun Entry.artFiles(
+    siblings: Map<String, Entry>,
+    single: Boolean,
+    subtitles: List<Entry> = emptyList(),
+): ArtFiles {
     val stem = name.stem().lowercase()
     fun picture(vararg names: String): Entry? =
         names.firstNotNullOfOrNull { name ->
@@ -36,11 +56,33 @@ internal fun Entry.artFiles(siblings: Map<String, Entry>, single: Boolean): ArtF
         picture("$stem-poster", stem) ?: if (single) picture("poster", "folder") else null,
         picture("$stem-fanart", "$stem-thumb")
             ?: if (single) picture("fanart", "backdrop") else null,
+        siblings["$stem.yingliu.xml"],
+        subtitles,
+        siblings,
     )
 }
 
 class Art(private val ctx: Context) {
     private val dir = File(ctx.cacheDir, "covers").apply { mkdirs() }
+
+    private val imageSlots = Semaphore(4)
+
+    internal suspend fun fetchEmby(source: Source, name: String, db: LibraryDb) {
+        require(validSegment(name) && name.startsWith("${source.id}-emby-"))
+        imageSlots.withPermit {
+            if (cached(name)) return@withPermit
+            val data = Share.connect(source, db.password(source)).use { (it as EmbyShare).image(name) }
+            val bitmap = readBitmap(data,if (name.startsWith("${source.id}-emby-a-")) 180 else 1280) ?: return@withPermit
+            val tmp = File.createTempFile("image", ".tmp", dir)
+            try {
+                tmp.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 88, it)) }
+                check(tmp.renameTo(File(dir, name)))
+            } finally {
+                bitmap.recycle()
+                tmp.delete()
+            }
+        }
+    }
 
     fun cached(path: String) = path.isNotEmpty() && File(dir, path).isFile
 
@@ -59,7 +101,7 @@ class Art(private val ctx: Context) {
     }
 
     fun remove(item: Entry) {
-        for (name in listOf(item.artwork, item.poster)) {
+        for (name in listOf(item.artwork, item.poster) + item.film.actors.map { it.image }) {
             if (name.startsWith("${item.source}-") && validSegment(name)) File(dir, name).delete()
         }
     }
@@ -83,8 +125,25 @@ class Art(private val ctx: Context) {
     }
 
     internal fun inspect(share: Share, item: Entry, files: ArtFiles): Entry {
-        val meta =
-            files.nfo?.let { runCatching { parseNfo(share.small(it, 1024 * 1024)) }.getOrNull() }
+        fun movie(entry: Entry?) =
+            entry?.let { runCatching { parseMovie(share.small(it, 1024 * 1024)) }.getOrNull() }
+        val meta = movie(files.nfo)
+        val extra = if (meta?.film?.code.isNullOrBlank()) null else movie(files.supplement)
+        val info = meta?.film?.withCompanion(extra?.film) ?: FilmInfo()
+        val actors =
+            info.actors.mapIndexed { i, actor ->
+                val face =
+                    files.siblings[actor.image.lowercase()]?.let {
+                        runCatching {
+                                readBitmap(share.small(it, 2 * 1024 * 1024), 160)?.let { bmp ->
+                                    store(item, "face-$i", bmp)
+                                }
+                            }
+                            .getOrNull()
+                    }
+                actor.copy(image = face.orEmpty())
+            }
+        var embedded = item.embeddedSubs
         fun cover(entry: Entry?, kind: String) =
             entry?.let {
                 runCatching {
@@ -102,7 +161,7 @@ class Art(private val ctx: Context) {
         // Leave unchanged video data alone on rescans, even when an NFO/poster was added.
         if (backdrop == null && item.artwork.endsWith("-t.jpg") && cached(item.artwork))
             backdrop = item.artwork
-        if (duration == 0L || width == 0 || backdrop == null)
+        if (duration == 0L || width == 0 || backdrop == null || embedded == Subtitles.UNKNOWN)
             runCatching {
                 share.open(item.path).use { file ->
                     var remaining = 12 * 1024 * 1024
@@ -163,6 +222,8 @@ class Art(private val ctx: Context) {
                     } finally {
                         reader.release()
                     }
+                    if (embedded == Subtitles.UNKNOWN && remaining > 0)
+                        embedded = embeddedSubtitles(data)
                 }
             }
         return item.copy(
@@ -171,25 +232,44 @@ class Art(private val ctx: Context) {
             height = height,
             artwork = backdrop ?: poster.orEmpty(),
             poster = poster.orEmpty(),
-            title = meta?.first.orEmpty(),
-            description = meta?.second.orEmpty(),
+            title = meta?.title.orEmpty(),
+            description = meta?.plot.orEmpty(),
+            embeddedSubs = embedded,
+            film =
+                info.copy(
+                    actors = actors,
+                    subtitles =
+                        info.subtitles
+                            .merge(embedded)
+                            .merge(item.externalSubtitles(files.subtitles)),
+                ),
         )
     }
 
-    private fun parseNfo(bytes: ByteArray): Pair<String, String> {
-        val p = Xml.newPullParser()
-        p.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
-        p.setInput(bytes.inputStream(), null)
-        var title = ""
-        var plot = ""
-        while (p.eventType != XmlPullParser.END_DOCUMENT) {
-            if (p.eventType == XmlPullParser.START_TAG)
-                when (p.name.lowercase()) {
-                    "title" -> title = p.nextText().trim().take(160)
-                    "plot" -> plot = p.nextText().trim().take(1500)
+    // Reuse the bounded thumbnail window. A failed probe is not proof of no subtitles.
+    private fun embeddedSubtitles(data: MediaDataSource): Subtitles {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(data)
+            var state = Subtitles.UNKNOWN
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) state = state.merge(Subtitles.NONE)
+                if (
+                    mime.startsWith("text/") ||
+                        mime.startsWith("application/") &&
+                            listOf("sub", "ttml", "vtt", "cea-", "tx3g", "ssa").any { it in mime }
+                ) {
+                    state =
+                        state.merge(
+                            subtitleLanguage(format.getString(MediaFormat.KEY_LANGUAGE).orEmpty())
+                        )
                 }
-            p.next()
+            }
+            return state
+        } finally {
+            extractor.release()
         }
-        return title to plot
     }
 }

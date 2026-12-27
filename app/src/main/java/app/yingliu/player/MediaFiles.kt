@@ -87,6 +87,7 @@ internal fun loadPlaybackSubtitles(
     source: Source,
     item: Entry,
     encoding: SubtitleEncoding = SubtitleEncoding.AUTO,
+    allowFolder: (String) -> Boolean,
 ): List<File> {
     if (item.size > 0 && offlineFile(context, item).length() == item.size) {
         val offlineSubs =
@@ -104,7 +105,7 @@ internal fun loadPlaybackSubtitles(
             }.getOrNull()
         }
     }
-    return loadSubtitles(dir, db, source, item, encoding)
+    return loadSubtitles(dir, db, source, item, encoding, allowFolder)
 }
 
 internal class ChangedFile : IOException()
@@ -203,6 +204,7 @@ class Downloads(private val m: PlayerModel) {
         )
             return
         val source = m.sources.find { it.id == e.source } ?: return
+        if (source.kind == SourceKind.EMBY) return
         val old = items[e.key]
         if (old != null && (!old.item.matchesRemote(e.size, e.modified) || old.ready)) {
             show = true
@@ -255,7 +257,7 @@ class Downloads(private val m: PlayerModel) {
                             }
                             ensureActive()
                             // A missing subtitle must not make a complete video unplayable.
-                            runCatching { loadSubtitles(dir, m.db, source, e) }
+                            runCatching { loadSubtitles(dir, m.db, source, e) { !m.tools.isPrivate(source, it) } }
                             ensureActive()
                             check(part.renameTo(offlineFile(app, e)))
                         }

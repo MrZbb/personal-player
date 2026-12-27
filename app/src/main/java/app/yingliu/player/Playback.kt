@@ -1137,7 +1137,7 @@ internal class Playback(
                                             req.source,
                                             req.item,
                                             style.encoding,
-                                        )
+                                        ) { !m.tools.isLocked(req.source, it) && (m.isPrivate(req.item) || !m.tools.isPrivate(req.source, it)) }
                                     }
                                     .getOrDefault(emptyList())
                             if (manualSub == null) fetched

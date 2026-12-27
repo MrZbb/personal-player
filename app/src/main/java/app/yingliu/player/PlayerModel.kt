@@ -11,6 +11,7 @@ import org.videolan.libvlc.LibVLC
 enum class Page(val label: String) {
     Home("首页"),
     Library("影视库"),
+    Discover("发现"),
     Files("文件"),
     Favorites("收藏"),
     Settings("设置"),
@@ -33,7 +34,11 @@ data class PlayRequest(
 
 class PlayerModel(app: Application) : AndroidViewModel(app) {
     val db = LibraryDb(app)
-    private val art = Art(app)
+    internal val art = Art(app)
+    private val embyWriter = Dispatchers.IO.limitedParallelism(1)
+    private var lastEmbyTry = 0L
+    private val updatingEmby = mutableSetOf<String>()
+    private val embyQueued = mutableSetOf<String>()
     private val prefs = app.getSharedPreferences("settings", 0)
     private val writer = Dispatchers.IO.limitedParallelism(1)
     var page by mutableStateOf(Page.Home)
@@ -44,6 +49,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         private set
 
     val tools = LibraryTools(this)
+    internal val discovery = Discovery(app.getSharedPreferences("library-tools", 0))
     val entries by derivedStateOf { tools.visible(allEntries) }
     val downloads = Downloads(this)
     val catalog = OnlineCatalog(this)
@@ -116,11 +122,13 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     var times by mutableStateOf(prefs.getBoolean("times", true))
     var boostRate by mutableFloatStateOf(prefs.getFloat("boostRate", 2f).coerceIn(2f, 5f))
     var volumeBoost by mutableStateOf(prefs.getBoolean("volumeBoost", true))
-    var seekSeconds by mutableIntStateOf(prefs.getInt("seekSeconds", 10).takeIf { it in seekSteps } ?: 10)
+    var seekSeconds by
+        mutableIntStateOf(prefs.getInt("seekSeconds", 10).takeIf { it in seekSteps } ?: 10)
     var doubleTapSeek by mutableStateOf(prefs.getBoolean("doubleTapSeek", false))
     var backgroundAudio by mutableStateOf(prefs.getBoolean("backgroundAudio", false))
     var autoPip by mutableStateOf(prefs.getBoolean("autoPip", false))
-    var bufferPreset by mutableStateOf(BufferPreset.fromId(prefs.getInt("bufferPreset", BufferPreset.SMOOTH.id)))
+    var bufferPreset by
+        mutableStateOf(BufferPreset.fromId(prefs.getInt("bufferPreset", BufferPreset.SMOOTH.id)))
     var preferredSubLang by mutableStateOf(prefs.getString("preferredSubLang", "zh").orEmpty())
     var preferredAudioLang by mutableStateOf(prefs.getString("preferredAudioLang", "").orEmpty())
     var subSize by mutableIntStateOf(prefs.getInt("subSize", 1))
@@ -217,6 +225,12 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
             page == Page.Files && location?.let { it.path != it.source.root } == true ->
                 location?.let { open(it.source, parent(it.path)) }
             page == Page.Search || page == Page.History -> page = prior
+            page == Page.Discover && discovery.shelf != Shelf.FILMS -> discovery.shelf = Shelf.FILMS
+            page == Page.Discover && discovery.activeId != null -> {
+                discovery.open()
+                discovery.shelf = Shelf.LISTS
+            }
+            page == Page.Discover && discovery.rule != FilmRule() -> discovery.open()
             else -> page = Page.Home
         }
     }
@@ -317,8 +331,10 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                                 when {
                                     target.user.isEmpty() -> ""
                                     same && password.isEmpty() -> String(db.password(old!!))
+                                    target.kind == SourceKind.EMBY -> embyLogin(target, password)
                                     else -> password
                                 }
+                            val readAt = System.currentTimeMillis()
                             val files =
                                 Share.connect(target, pass.toCharArray()).use {
                                     it.list(target.root)
@@ -326,7 +342,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                             ensureActive()
                             Share.persistAccess(target)
                             db.save(target, pass)
-                            db.index(target, target.root, files)
+                            db.index(target, target.root, files, readAt = readAt)
                             files
                         }
                     reload(true)
@@ -366,8 +382,19 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         error = null
         online = online - source.id
         viewModelScope.launch {
+            if (source.kind == SourceKind.EMBY) {
+                val secret = withContext(writer) { runCatching { db.password(source) }.getOrNull() }
+                if (secret != null)
+                    viewModelScope.launch(embyWriter) {
+                        runCatching {
+                            Share.connect(source, secret).use { (it as EmbyShare).logout() }
+                        }
+                    }
+            }
             downloads.removeSource(source)
             tools.forgetSource(source.id)
+            if (source.kind == SourceKind.EMBY)
+                ignoreEmby(ignoredEmbyRoots.filterNot { it.startsWith(source.id + ":") }.toSet())
             updateRoots(refreshRoots.filterNot { it.startsWith(source.id + ":") }.toSet())
             withContext(writer) {
                 db.remove(source)
@@ -394,14 +421,25 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                 try {
                     val files =
                         withContext(Dispatchers.IO) {
+                            val readAt = System.currentTimeMillis()
                             val files =
                                 Share.connect(source, db.password(source)).use { it.list(path) }
                             ensureActive()
-                            db.index(source, path, files)
+                            db.index(source, path, files, readAt = readAt)
                             files
                         }
                     reload()
                     online = online + source.id
+                    if (source.kind == SourceKind.EMBY) {
+                        if (
+                            path.isNotEmpty() &&
+                                !tools.isPrivate(source, path) &&
+                                (source.id + ":" + path) !in ignoredEmbyRoots
+                        ) {
+                            updateRoots(addScanRoot(refreshRoots, source.id, path))
+                        }
+                        syncEmby(source)
+                    }
                     loading = false
                     if (playing == null && scanning == null)
                         thumbJob = viewModelScope.launch { thumbnails(source, files) }
@@ -428,7 +466,19 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().putStringSet("refreshRoots", roots).apply()
     }
 
-    fun removeRoot(key: String) = updateRoots(refreshRoots - key)
+    private var ignoredEmbyRoots =
+        prefs.getStringSet("ignoredEmbyRoots", emptySet()).orEmpty().toSet()
+
+    private fun ignoreEmby(roots: Set<String>) {
+        ignoredEmbyRoots = roots
+        prefs.edit().putStringSet("ignoredEmbyRoots", roots).apply()
+    }
+
+    fun removeRoot(key: String) {
+        updateRoots(refreshRoots - key)
+        if (sources.any { it.id == key.substringBefore(':') && it.kind == SourceKind.EMBY })
+            ignoreEmby(ignoredEmbyRoots + key)
+    }
 
     fun scan(source: Source, path: String = source.root) {
         if (
@@ -445,6 +495,10 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     fun refreshIfDue() {
         if (!initialized || playing != null || castTarget != null || deleting || connecting) return
         val now = android.os.SystemClock.elapsedRealtime()
+        if (lastEmbyTry == 0L || now - lastEmbyTry >= 60000) {
+            lastEmbyTry = now
+            sources.filter { it.kind == SourceKind.EMBY }.forEach { syncEmby(it) }
+        }
         if (sync.enabled && (lastSync == 0L || now - lastSync >= 300_000)) {
             lastSync = now
             sync.run()
@@ -502,6 +556,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                                                 (automatic && tools.isPrivate(source, next))
                                         )
                                             continue
+                                        val readAt = System.currentTimeMillis()
                                         val files =
                                             try {
                                                 share.list(next)
@@ -523,9 +578,17 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                                             files.count { !it.folder && it.name.ext() in movieExt }
                                         val signature = directorySignature(files)
                                         count += videos
-                                        if (automatic && db.inspected(source.id, next, signature))
+                                        if (
+                                            automatic &&
+                                                source.kind != SourceKind.EMBY &&
+                                                db.inspected(source.id, next, signature) &&
+                                                !(videos > 0 &&
+                                                    files.any {
+                                                        it.folder && isSubtitleSubdir(it.name)
+                                                    })
+                                        )
                                             continue
-                                        db.index(source, next, files, signature)
+                                        db.index(source, next, files, signature, readAt)
                                         changed++
                                         withContext(Dispatchers.Main) {
                                             scanning =
@@ -533,7 +596,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                                                 else "扫描中 · $count 个视频"
                                             if (changed == 1 || changed % 10 == 0) reload()
                                         }
-                                        if (videos > 0) {
+                                        if (videos > 0 && source.kind != SourceKind.EMBY) {
                                             inspectFolder(
                                                 share,
                                                 files,
@@ -548,6 +611,8 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                             }
                             online = online + source.id
                             if (!automatic && !tools.isPrivate(source, path)) {
+                                if (source.kind == SourceKind.EMBY)
+                                    ignoreEmby(ignoredEmbyRoots - (source.id + ":" + path))
                                 updateRoots(addScanRoot(refreshRoots, source.id, path))
                             }
                         } catch (e: CancellationException) {
@@ -559,7 +624,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                     }
                     reload()
                     if (catalog.automatic && catalog.configured) {
-                        catalog.fillMissing(roots)
+                        catalog.fillMissing(roots.filterNot { it.source.kind == SourceKind.EMBY })
                     }
                     withContext(Dispatchers.IO) { art.trim() }
                     if (requested && changed == 0 && skipped == 0) {
@@ -586,7 +651,9 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun needsImage(e: Entry) =
-        !art.cached(e.artwork) || (e.poster.isNotEmpty() && !art.cached(e.poster))
+        !art.cached(e.artwork) ||
+            (e.poster.isNotEmpty() && !art.cached(e.poster)) ||
+            e.film.actors.any { it.image.isNotEmpty() && !art.cached(it.image) }
 
     private suspend fun inspectFolder(
         share: Share,
@@ -597,11 +664,16 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     ) {
         val siblings = files.filterNot { it.folder }.associateBy { it.name.lowercase() }
         val videos = files.filter { !it.folder && it.name.ext() in movieExt }
+        val subtitles =
+            SubtitleIndex(files) { dir ->
+                if (tools.isPrivate(dir)) emptyList()
+                else runCatching { share.list(dir.path) }.getOrDefault(emptyList())
+            }
         for (video in videos) {
             currentCoroutineContext().ensureActive()
             val item = db.video(video.source, video.path) ?: continue
             if (!refresh && !needsImage(item)) continue
-            val sidecars = item.artFiles(siblings, videos.size == 1)
+            val sidecars = item.artFiles(siblings, videos.size == 1, subtitles.forVideo(item))
             val stamp = sidecars.signature(item)
             if (incremental && !needsImage(item) && db.inspected(item.source, item.path, stamp))
                 continue
@@ -613,7 +685,10 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun thumbnails(source: Source, files: List<Entry>) {
-        if (files.none { !it.folder && it.name.ext() in movieExt }) return
+        if (
+            source.kind == SourceKind.EMBY || files.none { !it.folder && it.name.ext() in movieExt }
+        )
+            return
         val snapshot = entries
         try {
             withContext(Dispatchers.IO) {
@@ -691,18 +766,76 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // Serialize updates, coalesce frequent progress saves, and retry after a network failure.
+    private fun syncEmby(source: Source, interactive: Boolean = false) {
+        if (source.kind != SourceKind.EMBY || tools.isPrivate(source, source.root)) return
+        if (!updatingEmby.add(source.id)) {
+            embyQueued.add(source.id)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                do {
+                    embyQueued.remove(source.id)
+                    val pending =
+                        withContext(writer) { db.pendingEmby(source) }
+                            .filterNot { isPrivate(it.item) }
+                    if (pending.isEmpty()) continue
+                    withContext(embyWriter) {
+                        Share.connect(source, db.password(source)).use { share ->
+                            check(share is EmbyShare)
+                            for (update in pending) {
+                                ensureActive()
+                                if (tools.isPrivate(source, update.item.path)) continue
+                                if (update.favoriteAt > 0) {
+                                    share.setFavorite(update.item, update.item.favorite)
+                                    db.acknowledge(update, true)
+                                }
+                                if (update.progressAt > 0) {
+                                    share.setProgress(
+                                        update.item,
+                                        update.item.progress,
+                                        update.item.duration,
+                                        update.progressAt,
+                                    )
+                                    db.acknowledge(update, false)
+                                }
+                            }
+                        }
+                    }
+                } while (source.id in embyQueued)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (interactive && sources.any { it.id == source.id }) notice = "已保存在本机，稍后重试同步 Emby"
+            } finally {
+                updatingEmby.remove(source.id)
+            }
+        }
+    }
+
     fun favorite(e: Entry) {
         viewModelScope.launch {
             withContext(writer) { db.favorite(e) }
             reload()
-            sync.schedule()
+            val source = sources.find { it.id == e.source } ?: return@launch
+            if (source.kind == SourceKind.EMBY) syncEmby(source, interactive = true)
+            else sync.schedule()
         }
     }
 
     private fun queueForVideo(e: Entry): List<Entry> {
-        val videoList =
-            if (isPrivate(e)) entries.filter(::isPrivate) else tools.publicEntries(entries)
-        return (tools.queueFor(e) ?: playbackQueue(e, videoList, sort)).takeIf { videos ->
+        val queue =
+            tools.queueFor(e)
+                ?: when {
+                    isPrivate(e) -> playbackQueue(e, entries.filter(::isPrivate), sort)
+                    page == Page.Discover -> {
+                        // Keep the session order even as "unwatched" loses the current item.
+                        tools.publicEntries(playing?.queue ?: discovery.visibleQueue)
+                    }
+                    else -> playbackQueue(e, tools.publicLibrary, sort)
+                }
+        return queue.takeIf { videos ->
             videos.any { it.key == e.key && it.matchesRemote(e.size, e.modified) }
         } ?: listOf(e)
     }
@@ -722,6 +855,9 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         if (isPrivate(item) || (time <= 0 && length <= 0)) return
         viewModelScope.launch {
             withContext(writer) { db.remember(item, time.coerceAtLeast(0), length) }
+            sources
+                .find { it.id == item.source && it.kind == SourceKind.EMBY }
+                ?.let { syncEmby(it) }
             if (playing?.item?.key != item.key) reload()
         }
     }

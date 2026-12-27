@@ -19,7 +19,8 @@ internal fun networkSource(
 ): Source {
     val defaultScheme =
         when (kind) {
-            SourceKind.DAV -> "https"
+            SourceKind.DAV,
+            SourceKind.EMBY -> "https"
             SourceKind.FTP -> "ftp"
             SourceKind.NFS -> "nfs"
             else -> throw IllegalArgumentException("不支持此来源")
@@ -37,7 +38,10 @@ internal fun networkSource(
         "请填写服务器地址和目录，账号密码需单独输入"
     }
     val scheme = uri.scheme.lowercase()
-    require(scheme == defaultScheme || (kind == SourceKind.DAV && scheme == "http")) {
+    require(
+        scheme == defaultScheme ||
+            (kind in setOf(SourceKind.DAV, SourceKind.EMBY) && scheme == "http")
+    ) {
         "地址协议与所选来源不符"
     }
     val host = uri.host.removeSurrounding("[", "]")
@@ -51,12 +55,26 @@ internal fun networkSource(
         }
     require(port in 1..65535) { "端口应在 1 到 65535 之间" }
     require(!Regex("(?i)%2f|%5c").containsMatchIn(uri.rawPath)) { "不能使用转义的目录分隔符" }
-    val path = uri.path.trim('/')
+    val path =
+        uri.path.trim('/').let {
+            if (kind == SourceKind.EMBY) {
+                require(user.isNotBlank()) { "请填写 Emby 用户名" }
+                require(it.substringAfterLast('/') !in listOf("web", "index.html")) {
+                    "请填写 Emby 服务器地址，去掉网页路径"
+                }
+                if (it.substringAfterLast('/').equals("emby", true)) it.substringBeforeLast('/', "")
+                else it
+            } else it
+        }
     require(path.isEmpty() || path.split('/').all(::validMediaSegment)) { "目录名称无效" }
     require(user.none { it.isISOControl() || it == ':' }) { "用户名无效" }
     require(kind != SourceKind.NFS || user.isEmpty()) { "NFS 使用匿名读取" }
     return Source(
-        name = name.trim().ifBlank { path.substringAfterLast('/').ifBlank { host } },
+        name =
+            name.trim().ifBlank {
+                if (kind == SourceKind.EMBY) "Emby · $host"
+                else path.substringAfterLast('/').ifBlank { host }
+            },
         host = host,
         port = port,
         share = path,
