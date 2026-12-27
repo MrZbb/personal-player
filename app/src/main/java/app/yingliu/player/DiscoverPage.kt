@@ -372,6 +372,7 @@ private fun FilmResults(
             }
         }
         Label("${rows?.size ?: "…"} 部", 14, Dim, modifier = Modifier.weight(1f))
+        if (!rows.isNullOrEmpty()) RandomButton(m, rows)
         if (!rows.isNullOrEmpty())
             Tool(I.PlayArrow, "按当前顺序播放", Ink, Mint, 38, 23) { m.play(rows.first()) }
         Pill(

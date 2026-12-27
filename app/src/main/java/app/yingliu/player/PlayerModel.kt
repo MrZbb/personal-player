@@ -131,6 +131,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         mutableStateOf(
             PlayMode.fromId(prefs.getString("playMode", null), prefs.getBoolean("auto", true))
         )
+    var personalized by mutableStateOf(prefs.getBoolean("personalized", true))
     var primaryEngine by mutableStateOf(VideoEngine.read(prefs.getString("engine", null)))
     var autoFallback by mutableStateOf(prefs.getBoolean("autoFallback", true))
     var hw by mutableStateOf(prefs.getBoolean("hw", true))
@@ -188,6 +189,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         auto = playMode != PlayMode.PAUSE
         prefs
             .edit()
+            .putBoolean("personalized",personalized)
             .putBoolean("automaticScan", automaticScan)
             .putBoolean("grid", grid)
             .putString("sort", sort.name)

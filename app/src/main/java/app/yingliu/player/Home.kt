@@ -162,6 +162,7 @@ fun Home(m: PlayerModel) {
                         Modifier.align(Alignment.TopEnd).padding(end = gap, top = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(9.dp),
                     ) {
+                        RandomButton(m, videos)
                         Tool(I.Download, "离线下载", bg = Night.copy(.54f)) { m.downloads.show = true }
                         Tool(I.Search, "搜索", bg = Night.copy(.54f)) { m.nav(Page.Search) }
                         Tool(I.History, "播放记录", bg = Night.copy(.54f)) { m.nav(Page.History) }
@@ -210,6 +211,7 @@ fun Home(m: PlayerModel) {
                 }
                 Spacer(Modifier.height(10.dp))
             }
+            if (videos.size > 1) item { PickShelf(m) }
             if (history.isNotEmpty() && recent.any { it !in history }) item {
                 ShelfHeader("新入片库", "全部影片") { m.nav(Page.Library) }
                 LazyRow(contentPadding = PaddingValues(horizontal = gap), horizontalArrangement = Arrangement.spacedBy(14.dp)) {

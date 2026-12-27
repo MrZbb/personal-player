@@ -338,6 +338,9 @@ fun SettingsPage(m: PlayerModel) {
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Label("设置", 27, bold = true)
+        Column(Modifier.clip(Round).background(Panel)) {
+            toggle("个性化推荐","仅根据公开片库的收藏和观看进度在本机计算。关闭后显示未看精选。",m.personalized) { m.personalized = it }
+        }
         Label("播放", 15, Mint, true)
         Column(Modifier.clip(Round).background(Panel)) {
             toggle("记住播放位置", "再次打开时接着上次的位置播放", m.resume) { m.resume = it }

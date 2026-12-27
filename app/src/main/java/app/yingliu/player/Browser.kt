@@ -601,6 +601,7 @@ fun Details(m: PlayerModel, e: Entry) {
             if (e.description.length > 75 || e.description.count { it == '\n' } >= 4)
                 TextButton(onClick = { expanded = !expanded }) { Label(if (expanded) "收起" else "展开全文",14,Mint) }
         }
+        if (!e.folder && !isPrivate && !e.hidden) PickShelf(m, e)
         HorizontalDivider(Modifier.padding(vertical = 19.dp), color = Line)
         Label(
             if (source.name == source.host) source.endpoint()
