@@ -9,3 +9,5 @@
 -dontwarn javax.security.auth.kerberos.**
 # The event bus only uses Java listeners here, never Java EE EL filters.
 -dontwarn javax.el.**
+# libmpv calls the instance and observer methods through JNI.
+-keep class dev.jdtech.mpv.** { *; }

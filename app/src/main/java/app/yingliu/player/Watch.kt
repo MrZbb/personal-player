@@ -49,7 +49,7 @@ fun Watch(m: PlayerModel, request: PlayRequest) {
     val transform = remember(request.item.key) { mutableStateOf(VideoTransform()) }
     // Keep audio-only mode across episode transitions; clear if navigating to a private item.
     val audioOnly = remember { mutableStateOf(false) }
-    if (m.isPrivate(request.item) && audioOnly.value) audioOnly.value = false
+    if ((m.isPrivate(request.item) || request.engine != VideoEngine.VLC) && audioOnly.value) audioOnly.value = false
     // Reuse stable VLCVideoLayout views so PiP episode switches never recreate the pinned SurfaceView.
     val surfaceLayout = remember(activity) { VLCVideoLayout(activity) }
     val textureLayout = remember(activity) { VLCVideoLayout(activity) }
@@ -60,7 +60,7 @@ fun Watch(m: PlayerModel, request: PlayRequest) {
         onDispose { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
     }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        if (!hideSurface) {
+        if (!hideSurface && request.engine == VideoEngine.VLC) {
             key(useTexture) {
                 AndroidView(factory = { activeLayout }, modifier = Modifier.fillMaxSize())
             }
@@ -70,6 +70,7 @@ fun Watch(m: PlayerModel, request: PlayRequest) {
                 remember {
                     Playback(m, request, activity, activeLayout, session, manual, transform, audioOnly)
                 }
+            if (p.alternate && !p.suspended) AndroidView(factory = { p.output }, modifier = Modifier.fillMaxSize())
             LaunchedEffect(p.suspended) { hideSurface = p.suspended }
             WatchVideo(p, (activity as? MainActivity)?.inPip == true)
         }
@@ -353,7 +354,10 @@ private fun WatchVideo(p: Playback, inPip: Boolean) {
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     TextButton(onClick = m::exitPlayer) { Label("返回") }
-                    if (m.hw)
+                    VideoEngine.entries.filter { it != p.req.engine }.forEach { engine ->
+                        TextButton(onClick = { p.changeEngine(engine) }) { Label("改用 ${engine.label}",15,Mint) }
+                    }
+                    if (m.hw && p.req.engine != VideoEngine.EXO)
                         TextButton(onClick = { p.retry(software = true, preservePause = false) }) {
                             Label("关闭硬件解码重试", 15, Mint)
                         }
@@ -663,7 +667,7 @@ private fun Controls(p: Playback) {
         ) {
             Tool(Icons.AutoMirrored.Rounded.ArrowBack, "退出播放") { p.m.exitPlayer() }
             Label(
-                p.item.shortTitle(),
+                p.item.shortTitle() + "   ·   " + p.req.engine.label,
                 if (small) 16 else 20,
                 bold = true,
                 modifier = Modifier.weight(1f).padding(start = 6.dp, end = 10.dp),
@@ -692,9 +696,9 @@ private fun Controls(p: Playback) {
                 }
             }
             Tool(I.ScreenRotation, "切换横竖屏") { p.toggleOrientation() }
-            if (!small && !p.sensitive) Tool(I.Headphones, "后台听视频") { p.toggleAudioOnly() }
+            if (!small && !p.sensitive && !p.alternate) Tool(I.Headphones, "后台听视频") { p.toggleAudioOnly() }
             if (!small && p.supportsPip) Tool(I.PictureInPictureAlt, "画中画") { p.enterPip() }
-            if (!small && !p.sensitive) Tool(I.PhotoCamera, "截图保存") { p.panel = PanelKind.Capture }
+            if (!small && !p.sensitive && !p.alternate) Tool(I.PhotoCamera, "截图保存") { p.panel = PanelKind.Capture }
             if (!p.sensitive) p.indexedItem?.takeUnless { it.hidden }?.let { HeartButton(it, p.m) }
             Tool(I.LockOpen, "锁定画面") {
                 p.locked = true
@@ -900,9 +904,10 @@ private fun WatchMenu(
                             }
                         }
                         PanelKind.Fit -> {
-                            scaleLabels.forEachIndexed { i, name ->
+                            scaleLabels.take(if(p.alternate) 3 else scaleLabels.size).forEachIndexed { i, name ->
                                 option(name, i == p.scale) { p.zoom(i) }
                             }
+                            if (!p.alternate) {
                             HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Line)
                             Label(
                                 "画面变换  ·  ${p.transform.label}",
@@ -917,6 +922,7 @@ private fun WatchMenu(
                             if (p.transform.active) {
                                 option("重置画面旋转与镜像") { p.resetTransform() }
                             }
+                            } else PlaybackOption("用 VLC 旋转与镜像") { p.changeEngine(VideoEngine.VLC) }
                         }
                         PanelKind.Sound,
                         PanelKind.Sub ->
@@ -1006,7 +1012,38 @@ private fun WatchMenu(
                                     }
                                 }
                             }
+                            else {
+                                val subs = menu == PanelKind.Sub
+                                val options = remember(menu, p.trackRevision) { p.options(subs) }
+                                if (subs) {
+                                    option("关闭字幕",options.none { it.selected }) { p.selectTrack(true,-1) }
+                                    PlaybackOption("从媒体源选择字幕") { p.panel = PanelKind.RemoteSub }
+                                    if (!p.sensitive) {
+                                        option("从设备加载字幕") { subtitlePicker() }
+                                        PlaybackOption("搜索在线字幕") { p.panel = PanelKind.OnlineSub }
+                                    }
+                                }
+                                options.forEach { track ->
+                                    option(track.label, track.selected) { p.selectTrack(subs,track.key) }
+                                }
+                                PlaybackOption(if (subs) "用 VLC 调整字幕样式与偏移" else "用 VLC 调整音效与偏移") {
+                                    p.changeEngine(VideoEngine.VLC)
+                                }
+                            }
+                        PanelKind.Engines -> {
+                            VideoEngine.entries.forEach { engine ->
+                                option(engine.label, p.req.engine == engine) { p.changeEngine(engine) }
+                            }
+                            HorizontalDivider(color=Line)
+                            PlaybackOption("自动切换内核", p.m.autoFallback) {
+                                p.m.autoFallback = !p.m.autoFallback
+                                p.m.saveSettings()
+                            }
+                            Label("手动切换只影响当前影片。设置中可以调整默认内核。后台音频、截图和高级画面设置请用 VLC。",14,Dim,
+                                modifier=Modifier.padding(12.dp),lines=6)
+                        }
                         PanelKind.More -> {
+                            PlaybackOption("播放内核  ·  ${p.req.engine.label}") { p.panel = PanelKind.Engines }
                             Label(
                                 p.item.name,
                                 15,
@@ -1019,14 +1056,14 @@ private fun WatchMenu(
                                     p.pause()
                                     p.m.cast(p.item, p.time)
                                 }
-                                option(
+                                if (!p.alternate) option(
                                     if (p.audioOnly) "恢复视频画面" else "后台听视频（仅音频）",
                                     p.audioOnly,
                                 ) {
                                     p.toggleAudioOnly()
                                 }
                                 if (p.supportsPip && !p.audioOnly) option("画中画") { p.enterPip() }
-                                if (!p.audioOnly) PlaybackOption("截图保存") { p.panel = PanelKind.Capture }
+                                if (!p.audioOnly && !p.alternate) PlaybackOption("截图保存") { p.panel = PanelKind.Capture }
                             }
                             option("切换横竖屏") { p.toggleOrientation() }
                             if (p.chapters.size > 1) {
@@ -1071,13 +1108,13 @@ private fun WatchMenu(
                                 p.m.times = !p.m.times
                                 p.m.saveSettings()
                             }
-                            option("音量增益（最高 200%）", p.m.volumeBoost) {
+                            if(p.req.engine != VideoEngine.EXO) option("音量增益（最高 200%）", p.m.volumeBoost) {
                                 p.m.volumeBoost = !p.m.volumeBoost
                                 if (!p.m.volumeBoost && p.volume > 100) p.changeVolume(100)
                                 p.m.saveSettings()
                             }
                             PlaybackOption("媒体与解码信息") { p.panel = PanelKind.Info }
-                            option(if (p.m.hw) "切换到软件解码" else "切换到硬件解码") {
+                            if (p.req.engine != VideoEngine.EXO) option(if (p.m.hw) "切换到软件解码" else "切换到硬件解码") {
                                 p.m.hw = !p.m.hw
                                 p.m.saveSettings()
                                 p.retry()
@@ -1085,6 +1122,7 @@ private fun WatchMenu(
                             HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Line)
                             Label(
                                 if (p.sensitive) "私密播放期间仅临时记忆偏好，已关闭截图、投屏、画中画和后台播放。"
+                                else if (p.alternate) "使用 ${p.req.engine.label} 播放，音轨和字幕的临时选择仅本次有效。"
                                 else "为${p.group}记住音轨、字幕、音效、同步偏移、倍速和片头片尾时长。",
                                 14,
                                 Dim,

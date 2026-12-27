@@ -30,6 +30,8 @@ data class PlayRequest(
     val start: Long,
     val token: String = UUID.randomUUID().toString(),
     val startPaused: Boolean = false,
+    val engine: VideoEngine = VideoEngine.VLC,
+    val tried: Set<VideoEngine> = emptySet(),
 )
 
 class PlayerModel(app: Application) : AndroidViewModel(app) {
@@ -129,6 +131,8 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         mutableStateOf(
             PlayMode.fromId(prefs.getString("playMode", null), prefs.getBoolean("auto", true))
         )
+    var primaryEngine by mutableStateOf(VideoEngine.read(prefs.getString("engine", null)))
+    var autoFallback by mutableStateOf(prefs.getBoolean("autoFallback", true))
     var hw by mutableStateOf(prefs.getBoolean("hw", true))
     var times by mutableStateOf(prefs.getBoolean("times", true))
     var boostRate by mutableFloatStateOf(prefs.getFloat("boostRate", 2f).coerceIn(2f, 5f))
@@ -190,6 +194,8 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
             .putBoolean("resume", resume)
             .putBoolean("auto", auto)
             .putString("playMode", playMode.id)
+            .putString("engine", primaryEngine.name)
+            .putBoolean("autoFallback", autoFallback)
             .putBoolean("hw", hw)
             .putBoolean("times", times)
             .putFloat("boostRate", boostRate)
@@ -859,7 +865,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         if (tools.isLocked(source, e.path)) return
         val queue = queueForVideo(e)
         val start = if (resume && !fromStart && !e.completed) e.progress else 0
-        playing = PlayRequest(e, source, queue, start)
+        playing = PlayRequest(e, source, queue, start, engine = primaryEngine)
     }
 
     fun remember(item: Entry, time: Long, length: Long) {

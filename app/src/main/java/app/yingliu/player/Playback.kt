@@ -43,6 +43,7 @@ enum class PanelKind(val label: String) {
     Queue("播放列表"),
     Fit("画面比例"),
     More("播放设置"),
+    Engines("播放内核"),
     Skip("跳过片头片尾"),
     Sleep("睡眠定时"),
     Style("字幕样式"),
@@ -207,6 +208,82 @@ internal class Playback(
             )
             .build()
     private var engine: LibVLC? = null
+    val alternate = req.engine != VideoEngine.VLC
+    val output by lazy { android.widget.FrameLayout(activity) }
+    private var decoder: Decoder? = null
+    private var frameSeen = false
+    private var preparingSeconds = 0
+    private var withoutFrame = 0
+    private val seekable get() = decoder != null || player?.isSeekable == true
+
+    fun options(sub: Boolean) = decoder?.tracks(sub).orEmpty()
+    fun selectTrack(sub: Boolean, key: Int) {
+        decoder?.choose(sub, key)
+        trackRevision++
+    }
+
+    fun changeEngine(target: VideoEngine, automatic: Boolean = false) {
+        if (!current || (target == req.engine && failure == null)) return
+        val keepPaused = failure == null && pauseRequested
+        if (target != VideoEngine.VLC) {
+            transformState.value = VideoTransform()
+            audioOnlyState.value = false
+        }
+        m.playing = req.switchTo(target, time, keepPaused, automatic)
+    }
+
+    fun decoderError(message: String) {
+        if (!current || failure != null) return
+        val next = req.nextEngine()
+        if (m.autoFallback && next != null && active && !audioOnly) changeEngine(next, true)
+        else fail(message + if (req.tried.size == 2) "，三种内核均已尝试" else "")
+    }
+
+    private fun checkDecoder() {
+        if (!current || failure != null || pauseRequested || preview != null || !active || audioOnly) {
+            preparingSeconds = 0
+            withoutFrame = 0
+            stalledSeconds = 0
+            lastProgressTime = time
+            return
+        }
+        if (buffering || !hasStarted) {
+            if (++preparingSeconds >= 24) decoderError("等待解码超时")
+            return
+        }
+        preparingSeconds = 0
+        if (playing && !frameSeen && !voutReady && ++withoutFrame >= 8) {
+            decoderError("当前内核未输出画面")
+            return
+        }
+        if (playing && time == lastProgressTime) {
+            if (++stalledSeconds >= 7) decoderError("播放已停止响应")
+        } else stalledSeconds = 0
+        lastProgressTime = time
+    }
+
+    private fun sampleDecoder() {
+        val sample = decoder?.sample() ?: return
+        if (sample.length > 0) length = sample.length
+        if (sample.ready && sample.time >= 0) time = sample.time
+        if (sample.frame) frameSeen = true
+        if (sample.ended) {
+            if (!hasStarted && !sample.frame || length > 0 && length - maxOf(time, sample.time) > 4000)
+                decoderError("视频读取提前结束")
+            else finishEpisode()
+            return
+        }
+        if (sample.ready) hasStarted = true
+        buffering = !sample.ready && !pauseRequested
+        val running = sample.running && !pauseRequested
+        if (playing != running) {
+            playing = running
+            if (running) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else if (!buffering) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            updatePipParams()
+        }
+        if (running) checkSkips()
+    }
     private var video: VideoHandle? = null
     private var active = false
     private var viewsAttached = false
@@ -215,7 +292,7 @@ internal class Playback(
     private var layoutListener: View.OnLayoutChangeListener? = null
     private var textureListenerView: TextureView? = null
     private var hasStarted = false
-    private var restoreSpeedFrom = req.start.takeIf { prefs.speed != 1f && m.hw }
+    private var restoreSpeedFrom = req.start.takeIf { !alternate && prefs.speed != 1f && m.hw }
     private var pauseRequested = req.startPaused
     private var renderPausedFrame = req.startPaused
     private var voutReady = false
@@ -236,7 +313,6 @@ internal class Playback(
     private var preMuteVolume = 100
     private var lastProgressTime = -1L
     private var stalledSeconds = 0
-    private var hwRecoveryCount = 0
     private var initialCueNudged = false
     private val current
         get() = !closed && !finished && m.playing?.token == req.token
@@ -847,25 +923,6 @@ internal class Playback(
         }
     }
 
-    private fun checkHwStall() {
-        if (!playing || buffering || pauseRequested || !hasStarted || !m.hw || audioOnly || preview != null) {
-            stalledSeconds = 0
-            lastProgressTime = time
-            return
-        }
-        if (lastProgressTime >= 0L && time == lastProgressTime) {
-            stalledSeconds++
-            if (stalledSeconds >= 3 && hwRecoveryCount < 2) {
-                hwRecoveryCount++
-                stalledSeconds = 0
-                retry(software = false, preservePause = false)
-            }
-        } else {
-            stalledSeconds = 0
-            lastProgressTime = time
-        }
-    }
-
     private fun snapshotTechInfo(vlc: MediaPlayer, handle: VideoHandle): MediaTechInfo {
         val media = vlc.media
         return try {
@@ -1023,7 +1080,7 @@ internal class Playback(
             return
         }
         val skip = prefs.skip
-        if (!introChecked && player?.isSeekable == true) {
+        if (!introChecked && seekable) {
             introChecked = true
             if (skip.shouldSkipIntro(req.start, time, length)) {
                 seek(skip.intro * 1000L)
@@ -1090,7 +1147,7 @@ internal class Playback(
         if (sensitive && audioOnlyState.value) audioOnlyState.value = false
         val started = owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         active = started
-        if (!started && !sensitive && (audioOnly || m.backgroundAudio)) {
+        if (!started && !alternate && !sensitive && (audioOnly || m.backgroundAudio)) {
             inBackgroundAudio = true
         }
         PlaybackBridge.attach(this)
@@ -1100,6 +1157,7 @@ internal class Playback(
         if (supportsPip) {
             pipReceiver = runCatching { registerPipReceiver(activity) }.getOrNull()
         }
+        if (req.tried.isNotEmpty()) toast = "已自动切换至 ${req.engine.label}"
         if (usedTextureView) {
             val listener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyVideoTransform() }
             layoutListener = listener
@@ -1147,7 +1205,7 @@ internal class Playback(
                                 listOf(local) + fetched
                             }
                         }
-                    if (subs.isNotEmpty() && m.preparingFonts) {
+                    if (!alternate && subs.isNotEmpty() && m.preparingFonts) {
                         waitingForFonts = true
                         m.awaitFonts()
                         waitingForFonts = false
@@ -1156,86 +1214,104 @@ internal class Playback(
                     val remote = checkNotNull(pending)
                     video = remote
                     pending = null
-                    val options =
-                        arrayListOf(
-                            "--no-video-title-show",
-                            "--file-caching=${m.bufferPreset.cacheMs}",
-                            "--freetype-rel-fontsize=${listOf(24,18,13)[m.subSize]}",
-                            "--freetype-color=${captionColors[style.color]}",
-                            "--freetype-background-opacity=${if (style.background) 165 else 0}",
-                            "--freetype-outline-thickness=${if (style.outline) 4 else 0}",
-                            "--sub-margin=${captionMargins[style.margin]}",
-                            "--no-sub-autodetect-file",
-                        )
-                    style.encoding.vlcName?.let { options.add("--subsdec-encoding=$it") }
-                    if (prefs.subtitle == null && manualSub == null) {
-                        vlcLanguageHint(m.preferredSubLang)?.let { options.add("--sub-language=$it") }
-                    }
-                    if (prefs.audio == null) {
-                        vlcLanguageHint(m.preferredAudioLang)?.let { options.add("--audio-language=$it") }
-                    }
-                    val lib = LibVLC(activity.applicationContext, options)
-                    engine = lib
-                    val vlc = MediaPlayer(lib)
-                    player = vlc
-                    if (!inBackgroundAudio) {
-                        vlc.attachViews(layout, null, true, usedTextureView)
-                        viewsAttached = true
-                        vlc.videoScale = scales[scale]
-                        if (usedTextureView) {
-                            val tex = layout.findViewById<TextureView>(org.videolan.R.id.texture_video)
-                            if (tex != null && layoutListener != null) {
-                                textureListenerView = tex
-                                tex.addOnLayoutChangeListener(layoutListener)
-                            }
-                            handler.post { applyVideoTransform() }
-                        }
-                    }
-                    vlc.setEventListener { event -> if (current && failure == null) handle(event) }
-                    val media = Media(lib, remote.fd.fileDescriptor)
-                    try {
-                        media.setHWDecoderEnabled(m.hw, false)
-                        if (req.start > 0) media.addOption(":start-time=${req.start/1000.0}")
-                        val preferred =
-                            if (manualSub != null) 0
-                            else
-                                pickPreferredSidecarIndex(
-                                    subs.map { it.name },
-                                    prefs.subtitle,
-                                    m.preferredSubLang,
-                                )
-                        subs.forEachIndexed { i, f ->
-                            media.addSlave(
-                                IMedia.Slave(
-                                    IMedia.Slave.Type.Subtitle,
-                                    if (i == preferred) 4 else 2,
-                                    Uri.fromFile(f).toString(),
-                                )
-                            )
-                        }
-                        vlc.media = media
-                    } finally {
-                        media.release()
-                    }
-                    if (audioOnly || inBackgroundAudio) {
-                        vlc.setVideoTrackEnabled(false)
-                        if (!sensitive) PlaybackBridge.syncService(activity, true)
-                    }
-                    if ((active || inBackgroundAudio) && !pauseRequested) {
-                        play()
-                    } else if (active && renderPausedFrame) {
-                        // Decode the target frame once at req.start, then immediately pause in Playing.
-                        vlc.setVolume(0)
-                        vlc.play()
+                    if (alternate) {
+                        val d = if (req.engine == VideoEngine.EXO) ExoDecoder(output, this@Playback)
+                            else MpvDecoder(output, this@Playback)
+                        decoder = d
+                        val preferred = if (manualSub != null) 0 else
+                            pickPreferredSidecarIndex(subs.map { it.name },prefs.subtitle,m.preferredSubLang)
+                        d.prepare(remote, subs, preferred)
+                        d.speed(rate)
+                        if (active && !pauseRequested) play()
                     } else {
-                        buffering = false
+                        val options =
+                            arrayListOf(
+                                "--no-video-title-show",
+                                "--file-caching=${m.bufferPreset.cacheMs}",
+                                "--freetype-rel-fontsize=${listOf(24,18,13)[m.subSize]}",
+                                "--freetype-color=${captionColors[style.color]}",
+                                "--freetype-background-opacity=${if (style.background) 165 else 0}",
+                                "--freetype-outline-thickness=${if (style.outline) 4 else 0}",
+                                "--sub-margin=${captionMargins[style.margin]}",
+                                "--no-sub-autodetect-file",
+                            )
+                        style.encoding.vlcName?.let { options.add("--subsdec-encoding=$it") }
+                        if (prefs.subtitle == null && manualSub == null) {
+                            vlcLanguageHint(m.preferredSubLang)?.let { options.add("--sub-language=$it") }
+                        }
+                        if (prefs.audio == null) {
+                            vlcLanguageHint(m.preferredAudioLang)?.let { options.add("--audio-language=$it") }
+                        }
+                        val lib = LibVLC(activity.applicationContext, options)
+                        engine = lib
+                        val vlc = MediaPlayer(lib)
+                        player = vlc
+                        if (!inBackgroundAudio) {
+                            vlc.attachViews(layout, null, true, usedTextureView)
+                            viewsAttached = true
+                            vlc.videoScale = scales[scale]
+                            if (usedTextureView) {
+                                val tex = layout.findViewById<TextureView>(org.videolan.R.id.texture_video)
+                                if (tex != null && layoutListener != null) {
+                                    textureListenerView = tex
+                                    tex.addOnLayoutChangeListener(layoutListener)
+                                }
+                                handler.post { applyVideoTransform() }
+                            }
+                        }
+                        vlc.setEventListener { event -> if (current && failure == null) handle(event) }
+                        val media = Media(lib, remote.fd.fileDescriptor)
+                        try {
+                            media.setHWDecoderEnabled(m.hw, false)
+                            if (req.start > 0) media.addOption(":start-time=${req.start/1000.0}")
+                            val preferred =
+                                if (manualSub != null) 0
+                                else
+                                    pickPreferredSidecarIndex(
+                                        subs.map { it.name },
+                                        prefs.subtitle,
+                                        m.preferredSubLang,
+                                    )
+                            subs.forEachIndexed { i, f ->
+                                media.addSlave(
+                                    IMedia.Slave(
+                                        IMedia.Slave.Type.Subtitle,
+                                        if (i == preferred) 4 else 2,
+                                        Uri.fromFile(f).toString(),
+                                    )
+                                )
+                            }
+                            vlc.media = media
+                        } finally {
+                            media.release()
+                        }
+                        if (audioOnly || inBackgroundAudio) {
+                            vlc.setVideoTrackEnabled(false)
+                            if (!sensitive) PlaybackBridge.syncService(activity, true)
+                        }
+                        if ((active || inBackgroundAudio) && !pauseRequested) {
+                            play()
+                        } else if (active && renderPausedFrame) {
+                            // Decode the target frame once at req.start, then immediately pause in Playing.
+                            vlc.setVolume(0)
+                            vlc.play()
+                        } else {
+                            buffering = false
+                        }
                     }
                     var ticks = 0
-                    while (isActive) {
-                        delay(1000)
+                    while (isActive && current && failure == null) {
+                        if (alternate) {
+                            repeat(4) {
+                                delay(250)
+                                if (!current || failure != null) return@launch
+                                sampleDecoder()
+                            }
+                        } else delay(1000)
+                        if (!current || failure != null) break
                         ticks++
                         refreshMetrics()
-                        checkHwStall()
+                        checkDecoder()
                         if (playing && ticks % 5 == 0) save()
                         if ((inBackgroundAudio || audioOnly) && !sensitive && ticks % 2 == 0) {
                             PlaybackBridge.syncService(activity, true)
@@ -1244,7 +1320,9 @@ internal class Playback(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    fail(if (video == null) errorText(e) else "播放器初始化失败，试试关闭硬件解码")
+                    if (video == null) fail(errorText(e)) else decoderError("播放内核初始化失败")
+                } catch (_: LinkageError) {
+                    decoderError("设备无法载入此内核")
                 } finally {
                     runCatching { pending?.close() }
                     if (video == null)
@@ -1370,10 +1448,10 @@ internal class Playback(
                 trackRevision++
                 updatePipParams()
             }
-            MediaPlayer.Event.EncounteredError -> fail("无法解码或读取视频，请检查文件或尝试切换解码方式")
+            MediaPlayer.Event.EncounteredError -> decoderError("无法解码或读取视频，请检查文件或尝试切换解码方式")
             MediaPlayer.Event.EndReached -> {
                 if (!hasStarted || (length > 0 && length - time > 4000)) {
-                    fail("视频读取提前结束，请检查文件或共享连接")
+                    decoderError("视频读取提前结束，请检查文件或共享连接")
                     return
                 }
                 finishEpisode()
@@ -1398,7 +1476,8 @@ internal class Playback(
     }
 
     private fun play() {
-        val vlc = player ?: return
+        val vlc = player
+        if (vlc == null && decoder == null) return
         if ((!active && !inBackgroundAudio) || !current || failure != null) return
         renderPausedFrame = false
         handler.removeCallbacks(pausedFrameFallback)
@@ -1408,8 +1487,9 @@ internal class Playback(
         if (!focused)
             focused = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         if (focused) {
-            vlc.setVolume(volume)
-            vlc.play()
+            vlc?.setVolume(volume)
+            vlc?.play()
+            decoder?.play(true)
         } else {
             toast = "未获得音频焦点，点播放重试"
             buffering = false
@@ -1421,6 +1501,7 @@ internal class Playback(
         if (!current) return
         pauseRequested = true
         stalledSeconds = 0
+        decoder?.play(false)
         if (player?.isPlaying == true) player?.pause()
         if (focused) {
             audio.abandonAudioFocusRequest(focus)
@@ -1436,7 +1517,7 @@ internal class Playback(
 
     fun seek(ms: Long) {
         taps++
-        if (length <= 0 || player?.isSeekable != true) {
+        if (length <= 0 || !seekable) {
             toast = "当前视频暂不支持跳转"
             return
         }
@@ -1451,23 +1532,27 @@ internal class Playback(
             restoreSpeedFrom = time
         }
         player?.setTime(time, false)
+        decoder?.seek(time)
     }
 
     fun speed(value: Float) {
         restoreSpeedFrom = null
         rememberSettings(prefs.copy(speed = value.coerceIn(0.5f, 5f)))
         player?.rate = prefs.speed
+        decoder?.speed(prefs.speed)
     }
 
     fun zoom(index: Int) {
         scale = index
         player?.videoScale = scales[index]
+        decoder?.resize(index)
     }
 
     fun boost(enable: Boolean) {
-        if (!m.times || player == null) return
+        if (!m.times || (player == null && decoder == null)) return
         boosting = enable
         player?.rate = if (enable) m.boostRate else rate
+        decoder?.speed(if (enable) m.boostRate else rate)
     }
 
     fun brightness(): Float =
@@ -1488,9 +1573,10 @@ internal class Playback(
     }
 
     fun changeVolume(value: Int) {
-        val maxVol = if (m.volumeBoost) 200 else 100
+        val maxVol = if (m.volumeBoost && req.engine != VideoEngine.EXO) 200 else 100
         volume = value.coerceIn(0, maxVol)
         player?.setVolume(volume)
+        decoder?.volume(volume)
         toast = "音量  $volume%" + if (volume > 100) "（增益）" else ""
     }
 
@@ -1506,6 +1592,7 @@ internal class Playback(
                 start = time,
                 token = java.util.UUID.randomUUID().toString(),
                 startPaused = keepPaused,
+                tried = if (failure != null) emptySet() else req.tried,
             )
     }
 
@@ -1547,7 +1634,7 @@ internal class Playback(
                 locked = false
                 panel = null
                 val keepAudio =
-                    !closed &&
+                    !alternate && !closed &&
                         !sensitive &&
                         failure == null &&
                         hasStarted &&
@@ -1621,6 +1708,8 @@ internal class Playback(
         chapters = emptyList()
         // Immediately drop cached prefetch blocks on the calling thread to prevent heap stacking.
         stream?.cancelPrefetch()
+        decoder?.release()
+        decoder = null
         val done = CompletableDeferred<Unit>()
         lastRelease.set(done)
         releases.execute {

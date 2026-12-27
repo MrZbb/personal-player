@@ -351,6 +351,12 @@ fun SettingsPage(m: PlayerModel) {
                 m.playMode = PlayMode.entries[idx]
                 m.saveSettings()
             }
+            SettingChoiceRow("首选播放内核", "播放时也能在「更多」中切换，VLC 支持完整高级功能", m.primaryEngine.label,
+                VideoEngine.entries.map { it.label }, m.primaryEngine.ordinal) { index ->
+                m.primaryEngine = VideoEngine.entries[index]
+                m.saveSettings()
+            }
+            toggle("自动切换内核", "解码失败或播放卡死时换用其他内核，保留进度",m.autoFallback) { m.autoFallback = it }
             toggle("硬件解码", "优先使用设备解码。遇到黑屏或花屏可关闭后重试", m.hw) { m.hw = it }
             SettingChoiceRow(
                 "网络缓冲策略",
@@ -470,7 +476,7 @@ fun SettingsPage(m: PlayerModel) {
         Label("本地记录", 15, Mint, true)
         TextButton(onClick = { clear = true }) { Label("清空播放记录", 16, Heart) }
         Label(
-            "映流  ${BuildConfig.VERSION_NAME}   ·   ARM64   ·   基于 LibVLC 和 SMBJ",
+            "映流  ${BuildConfig.VERSION_NAME}   ·   ARM64   ·   VLC / ExoPlayer / mpv",
             14,
             Dim,
             lines = 2,

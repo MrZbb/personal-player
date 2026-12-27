@@ -255,6 +255,16 @@ internal fun ChaptersMenu(p: Playback) {
 @Composable
 internal fun MediaInfoMenu(p: Playback) {
     LaunchedEffect(p) { p.refreshMetrics() }
+    if (p.alternate) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Label(p.req.engine.label,21,Mint,true)
+            Label("${p.item.resolution}   ·   ${clock(p.time)} / ${clock(p.length)}")
+            Label("读取速率   ${speedText(p.readSpeedBps)}")
+            Label("预读缓冲   ${sizeText(p.bufferedAheadBytes)}")
+            Label("${p.m.bufferPreset.label}   ·   ${p.req.source.kind.label}",14,Dim)
+        }
+        return
+    }
     val info = p.mediaInfo
     if (info == null) {
         Box(Modifier.fillMaxWidth().padding(24.dp), Alignment.Center) { Busy() }
