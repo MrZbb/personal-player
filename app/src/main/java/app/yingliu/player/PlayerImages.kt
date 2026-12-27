@@ -134,7 +134,7 @@ internal fun applyBitmapTransform(source: Bitmap, rotation: Int, mirrored: Boole
 
 /** Capture only LibVLC's video and optional subtitle surfaces, never the surrounding UI. */
 internal suspend fun Playback.saveScreenshot(includeSubtitles: Boolean) {
-    if (sensitive || m.isPrivate(req.item) || suspended || capturing) return
+    if (protectedScreen || m.isPrivate(req.item) || suspended || capturing) return
     val vlc = player ?: return
     capturing = true
     try {

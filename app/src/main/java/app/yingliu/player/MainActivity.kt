@@ -6,7 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.LruCache
 import android.view.KeyEvent
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -40,7 +40,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import java.io.File
 import kotlinx.coroutines.*
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val model by viewModels<PlayerModel>()
 
     var inPip by mutableStateOf(false)
@@ -67,6 +67,10 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         if (!isChangingConfigurations) {
             model.tools.lock()
+            if (model.gate.enabled) {
+                if (model.playing != null) model.exitPlayer()
+                model.gate.lock()
+            }
             if (model.backgroundScan) model.stopScan()
         }
         super.onStop()
@@ -94,7 +98,7 @@ class MainActivity : ComponentActivity() {
             ) {
                 if (inPip && model.playing == null)
                     Box(Modifier.fillMaxSize().background(Color.Black))
-                else PlayerApp(model)
+                else ProtectedApp(model) { PlayerApp(model) }
             }
         }
     }
@@ -301,6 +305,7 @@ private fun PlayerApp(m: PlayerModel) {
             owner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
                 while (isActive) {
                     m.refreshIfDue()
+                    m.updates.checkIfDue()
                     delay(30_000L)
                 }
             }
@@ -369,6 +374,7 @@ private fun PlayerApp(m: PlayerModel) {
             m.playing?.let { request -> Watch(m, request) }
             LibraryDialogs(m)
             FeatureDialogs(m)
+            UpdateDialog(m)
         }
     }
 }

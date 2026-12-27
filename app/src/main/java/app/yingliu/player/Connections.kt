@@ -339,6 +339,15 @@ fun SettingsPage(m: PlayerModel) {
     ) {
         Label("设置", 27, bold = true)
         Column(Modifier.clip(Round).background(Panel)) {
+            LockOptions(m)
+            HorizontalDivider(color = Line)
+            ViewingSettings(m)
+            HorizontalDivider(color = Line)
+            OptionRow(I.SystemUpdate, "版本更新", "当前版本 ${BuildConfig.VERSION_NAME} · 通过 WebDAV 检查新版") {
+                m.updates.dialog = true
+            }
+        }
+        Column(Modifier.clip(Round).background(Panel)) {
             toggle("个性化推荐","仅根据公开片库的收藏和观看进度在本机计算。关闭后显示未看精选。",m.personalized) { m.personalized = it }
         }
         Label("播放", 15, Mint, true)
@@ -494,7 +503,7 @@ fun SettingsPage(m: PlayerModel) {
     if (clear)
         Confirm(
             "清空播放记录？",
-            "本机的续播位置将清空，收藏会保留。" +
+            "本机的续播位置和观影统计将清空，收藏会保留。" +
                 (if (m.sources.any { it.kind == SourceKind.EMBY }) "Emby 服务端记录保留，刷新时会重新读取。" else "") +
                 (if (m.sync.enabled) "清空操作也会同步到 WebDAV。" else ""),
             "清空",

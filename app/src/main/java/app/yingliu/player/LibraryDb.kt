@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.core.database.sqlite.transaction
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -75,7 +76,7 @@ internal object Vault {
     }
 }
 
-class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 3) {
+class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 4) {
     init {
         setWriteAheadLoggingEnabled(true)
     }
@@ -99,11 +100,57 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 3) {
         db.execSQL("CREATE INDEX folders ON library(source,parent)")
         addVersionTwo(db)
         addVersionThree(db)
+        addVersionFour(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) addVersionTwo(db)
         if (oldVersion < 3) addVersionThree(db)
+        if (oldVersion < 4) addVersionFour(db)
+    }
+
+    private fun addVersionFour(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE viewing(source TEXT NOT NULL, path TEXT NOT NULL,
+            day INTEGER NOT NULL, millis INTEGER NOT NULL, PRIMARY KEY(source,path,day),
+            FOREIGN KEY(source,path) REFERENCES library(source,path) ON DELETE CASCADE)"""
+        )
+        db.execSQL(
+            """CREATE TRIGGER reset_viewing AFTER UPDATE OF size,modified ON library
+            WHEN OLD.size<>NEW.size OR OLD.modified<>NEW.modified
+            BEGIN DELETE FROM viewing WHERE source=OLD.source AND path=OLD.path; END"""
+        )
+    }
+
+    internal fun addViewing(e: Entry, day: Long, ms: Long) {
+        if (ms <= 0L) return
+        writableDatabase.transaction {
+            execSQL(
+                """INSERT OR IGNORE INTO viewing(source,path,day,millis)
+                SELECT source,path,?,0 FROM library WHERE source=? AND path=? AND folder=0
+                AND hidden=0 AND size=? AND modified=?""",
+                arrayOf<Any>(day, e.source, e.path, e.size, e.modified),
+            )
+            execSQL(
+                """UPDATE viewing SET millis=millis+? WHERE source=? AND path=? AND day=?
+                AND EXISTS(SELECT 1 FROM library WHERE source=? AND path=? AND size=? AND modified=? AND hidden=0)""",
+                arrayOf<Any>(ms, e.source, e.path, day, e.source, e.path, e.size, e.modified),
+            )
+        }
+    }
+
+    internal fun viewingDays(): List<WatchDay> =
+        readableDatabase.rawQuery("SELECT source,path,day,millis FROM viewing", null).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    val key = c.getString(0) + ":" + c.getString(1)
+                    add(WatchDay(key, c.getLong(2), c.getLong(3)))
+                }
+            }
+        }
+
+    internal fun clearViewing() {
+        writableDatabase.delete("viewing", null, null)
     }
 
     private fun addVersionTwo(db: SQLiteDatabase) {
@@ -590,6 +637,7 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 3) {
     }
 
     fun clearHistory() {
+        clearViewing()
         writableDatabase.execSQL(
             "UPDATE library SET progress=0,watched=0,progressAt=CASE WHEN source IN (SELECT id FROM sources WHERE kind='EMBY') THEN 0 ELSE ? END WHERE watched>0",
             arrayOf(System.currentTimeMillis()),

@@ -54,7 +54,7 @@ internal fun picks(public: List<Entry>, seed: Entry? = null, personalized: Boole
         val hits = film.attributes().mapNotNull { field -> weights[field]?.let { field to it } }.sortedByDescending { it.second }
         if (seed != null && hits.isEmpty()) return@mapNotNull null
         val reason = hits.firstOrNull()?.first?.let {
-            if (seed != null) "同${it.label} · ${it.value}" else "常看${it.label} · ${it.value}"
+            if (seed != null) "同${it.label} · ${it.value}" else "偏好${it.label} · ${it.value}"
         } ?: if (film.film.rating > 0) "片库评分 · ${film.film.rating.stars()}" else "未看作品"
         Pick(film, reason, hits.take(5).sumOf { it.second } + film.film.rating * .28)
     }.sortedWith(compareByDescending<Pick> { it.score }.thenByDescending { it.film.addedAt }.thenBy { it.film.key })
@@ -80,14 +80,14 @@ internal fun PickShelf(m: PlayerModel, seed: Entry? = null) {
     var offset by remember(matches) { mutableIntStateOf(0) }
     val batch = minOf(10,matches.size)
     val selected = (matches.drop(offset) + matches.take(offset)).take(batch)
-    val title = if (seed != null) "相似影片" else if (personalized && matches.any { it.reason.startsWith("常看") }) "为你推荐" else "未看精选"
+    val title = if (seed != null) "相似影片" else if (personalized && matches.any { it.reason.startsWith("偏好") }) "为你推荐" else "未看精选"
     val gutter = if (seed == null) Gap else 0.dp
     LaunchedEffect(offset) { state.scrollToItem(0) }
     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal=gutter).height(49.dp), verticalAlignment=Alignment.CenterVertically) {
             Label(title, 21, bold=true, modifier=Modifier.weight(1f))
-            if (matches.size > 1) TextButton(onClick = {
-                offset = (offset + if(matches.size > batch) batch else 1) % matches.size
+            if (matches.size > batch) TextButton(onClick = {
+                offset = (offset + batch) % matches.size
             }) {
                 Icon(I.Refresh,null,Modifier.size(18.dp),tint=Mint)
                 Label(" 换一批",14,Mint)

@@ -134,6 +134,11 @@ fun Home(m: PlayerModel) {
                 .distinctBy { it.episodeInfo()?.groupKey ?: it.key }
                 .map { e -> e.episodeInfo()?.let { series[it.groupKey]?.selected } ?: e }
         }
+    val newArrivals = remember(history, recent) {
+        val watching = history.mapTo(hashSetOf()) { it.key }
+        if (watching.isEmpty()) emptyList()
+        else recent.asSequence().filterNot { it.key in watching }.take(16).toList()
+    }
     val hero =
         remember(history, recent) {
             (history.take(5) + recent.take(5))
@@ -212,10 +217,10 @@ fun Home(m: PlayerModel) {
                 Spacer(Modifier.height(10.dp))
             }
             if (videos.size > 1) item { PickShelf(m) }
-            if (history.isNotEmpty() && recent.any { it !in history }) item {
+            if (newArrivals.isNotEmpty()) item {
                 ShelfHeader("新入片库", "全部影片") { m.nav(Page.Library) }
                 LazyRow(contentPadding = PaddingValues(horizontal = gap), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    items(recent.filter { it !in history }.take(16), key = { it.key }) { e ->
+                    items(newArrivals, key = { it.key }) { e ->
                         Box(Modifier.width(if (small) 114.dp else 145.dp)) {
                             FilmTile(e) { m.detailId = e.key }
                         }

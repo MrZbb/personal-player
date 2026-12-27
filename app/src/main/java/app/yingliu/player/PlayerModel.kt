@@ -42,6 +42,8 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     private val updatingEmby = mutableSetOf<String>()
     private val embyQueued = mutableSetOf<String>()
     private val prefs = app.getSharedPreferences("settings", 0)
+    internal val gate = AppGate(prefs)
+    internal val updates = AppUpdates(this, prefs)
     private val writer = Dispatchers.IO.limitedParallelism(1)
     var page by mutableStateOf(Page.Home)
     var prior = Page.Home
@@ -180,6 +182,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             reload(true)
             downloads.restore()
+            updates.cleanCache()
             initialized = true
             withContext(Dispatchers.IO) { art.trim() }
         }
@@ -860,7 +863,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun play(e: Entry, fromStart: Boolean = false) {
-        if (pendingDeletion != null) return
+        if (pendingDeletion != null || gate.locked) return
         val source = sources.firstOrNull { it.id == e.source } ?: return
         thumbJob?.cancel()
         stopScan()
@@ -879,6 +882,24 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
                 ?.let { syncEmby(it) }
             if (playing?.item?.key != item.key) reload()
         }
+    }
+
+    internal fun recordViewing(item: Entry, ms: Long) {
+        if (ms <= 0 || isPrivate(item) || item.hidden || item.folder) return
+        val day = java.time.LocalDate.now().toEpochDay()
+        viewModelScope.launch {
+            try {
+                withContext(writer) { db.addViewing(item, day, ms) }
+            } catch (_: android.database.sqlite.SQLiteException) {
+                notice = "本次观看时长未保存，请检查设备存储空间"
+            }
+        }
+    }
+
+    internal suspend fun viewingDays() = withContext(writer) { db.viewingDays() }
+
+    internal suspend fun clearViewing() {
+        withContext(writer) { db.clearViewing() }
     }
 
     fun clearHistory() {

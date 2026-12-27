@@ -6,7 +6,6 @@ import android.hardware.biometrics.BiometricManager.Authenticators
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.CancellationSignal
-import android.view.WindowManager
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -444,12 +443,6 @@ fun LibraryDialogs(m: PlayerModel) {
     val pip = (activity as? MainActivity)?.inPip == true
     LaunchedEffect(pip, tools.unlocked) { if (pip && tools.unlocked) tools.lock() }
     if (tools.unlocked) {
-        DisposableEffect(activity) {
-            val secure = WindowManager.LayoutParams.FLAG_SECURE
-            val wasSecure = (activity.window.attributes.flags and secure) != 0
-            activity.window.addFlags(secure)
-            onDispose { if (!wasSecure) activity.window.clearFlags(secure) }
-        }
         if (tools.showPrivate) PrivateFolders(tools)
     }
     val target = tools.addingKey?.let { tools.publicIndex[it] }

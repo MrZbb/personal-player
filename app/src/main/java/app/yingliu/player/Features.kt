@@ -124,7 +124,7 @@ fun VideoActions(m: PlayerModel, e: Entry) {
 }
 
 @Composable
-private fun OptionRow(icon: ImageVector, title: String, detail: String, open: () -> Unit) {
+internal fun OptionRow(icon: ImageVector, title: String, detail: String, open: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = open).padding(18.dp),
         verticalAlignment = Alignment.CenterVertically,

@@ -126,7 +126,7 @@ private fun WatchVideo(p: Playback, inPip: Boolean) {
         }
     }
     LaunchedEffect(m.backgroundAudio, p.audioOnly) {
-        if (!p.sensitive && (m.backgroundAudio || p.audioOnly)) requestNotifyPermissionIfNeeded()
+        if (!p.protectedScreen && !p.alternate && (m.backgroundAudio || p.audioOnly)) requestNotifyPermissionIfNeeded()
     }
     val subtitlePicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -696,9 +696,9 @@ private fun Controls(p: Playback) {
                 }
             }
             Tool(I.ScreenRotation, "切换横竖屏") { p.toggleOrientation() }
-            if (!small && !p.sensitive && !p.alternate) Tool(I.Headphones, "后台听视频") { p.toggleAudioOnly() }
+            if (!small && !p.protectedScreen && !p.alternate) Tool(I.Headphones, "后台听视频") { p.toggleAudioOnly() }
             if (!small && p.supportsPip) Tool(I.PictureInPictureAlt, "画中画") { p.enterPip() }
-            if (!small && !p.sensitive && !p.alternate) Tool(I.PhotoCamera, "截图保存") { p.panel = PanelKind.Capture }
+            if (!small && !p.protectedScreen && !p.alternate) Tool(I.PhotoCamera, "截图保存") { p.panel = PanelKind.Capture }
             if (!p.sensitive) p.indexedItem?.takeUnless { it.hidden }?.let { HeartButton(it, p.m) }
             Tool(I.LockOpen, "锁定画面") {
                 p.locked = true
@@ -1056,14 +1056,14 @@ private fun WatchMenu(
                                     p.pause()
                                     p.m.cast(p.item, p.time)
                                 }
-                                if (!p.alternate) option(
+                                if (!p.alternate && !p.protectedScreen) option(
                                     if (p.audioOnly) "恢复视频画面" else "后台听视频（仅音频）",
                                     p.audioOnly,
                                 ) {
                                     p.toggleAudioOnly()
                                 }
                                 if (p.supportsPip && !p.audioOnly) option("画中画") { p.enterPip() }
-                                if (!p.audioOnly && !p.alternate) PlaybackOption("截图保存") { p.panel = PanelKind.Capture }
+                                if (!p.audioOnly && !p.alternate && !p.protectedScreen) PlaybackOption("截图保存") { p.panel = PanelKind.Capture }
                             }
                             option("切换横竖屏") { p.toggleOrientation() }
                             if (p.chapters.size > 1) {

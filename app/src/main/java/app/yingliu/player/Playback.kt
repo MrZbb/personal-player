@@ -180,6 +180,7 @@ internal class Playback(
     val audioOnlyState: MutableState<Boolean>,
 ) : LifecycleEventObserver, PlaybackControlTarget {
     val sensitive = m.isPrivate(req.item)
+    val protectedScreen = sensitive || m.gate.enabled
     val usedTextureView = transformState.value.active
     private val settingsKey = req.item.preferenceKey
     var prefs by mutableStateOf(session.read(settingsKey, sensitive))
@@ -278,6 +279,7 @@ internal class Playback(
         val running = sample.running && !pauseRequested
         if (playing != running) {
             playing = running
+            meter()
             if (running) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             else if (!buffering) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             updatePipParams()
@@ -311,6 +313,14 @@ internal class Playback(
             }
         }
     private var preMuteVolume = 100
+    private val watchMeter = WatchMeter()
+    private fun meter(flush: Boolean = false) {
+        if (sensitive) return
+        val activeTime =
+            !flush && playing && !buffering && !pauseRequested && !suspended &&
+                !closed && !finished && failure == null && preview == null
+        m.recordViewing(req.item, watchMeter.sample(SystemClock.elapsedRealtime(), activeTime, flush))
+    }
     private var lastProgressTime = -1L
     private var stalledSeconds = 0
     private var initialCueNudged = false
@@ -329,7 +339,7 @@ internal class Playback(
     var capturing by mutableStateOf(false)
     var importing by mutableStateOf(false)
     val supportsPip =
-        !sensitive &&
+        !protectedScreen &&
             activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
     private var closed = false
     private var finished = false
@@ -361,7 +371,7 @@ internal class Playback(
         get() = transformState.value
 
     val audioOnly
-        get() = !sensitive && audioOnlyState.value
+        get() = !protectedScreen && audioOnlyState.value
 
     var toast by mutableStateOf("")
     var preview by mutableStateOf<Long?>(null)
@@ -667,8 +677,8 @@ internal class Playback(
     }
 
     fun toggleAudioOnly() {
-        if (sensitive) {
-            toast = "私密播放期间不支持后台听视频"
+        if (protectedScreen || alternate) {
+            toast = "当前模式不支持后台听视频"
             return
         }
         val enable = !audioOnlyState.value
@@ -1114,6 +1124,7 @@ internal class Playback(
     private fun finishEpisode() {
         if (!current) return
         finished = true
+        meter(true)
         val end = maxOf(time, length, 1L)
         if (!sensitive) m.remember(req.item, end, end)
         val allowContinue = !pauseRequested && session.sleep.allowsNext(SystemClock.elapsedRealtime())
@@ -1144,10 +1155,10 @@ internal class Playback(
     }
 
     fun start(scope: CoroutineScope, owner: LifecycleOwner) {
-        if (sensitive && audioOnlyState.value) audioOnlyState.value = false
+        if (protectedScreen && audioOnlyState.value) audioOnlyState.value = false
         val started = owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         active = started
-        if (!started && !alternate && !sensitive && (audioOnly || m.backgroundAudio)) {
+        if (!started && !alternate && !protectedScreen && (audioOnly || m.backgroundAudio)) {
             inBackgroundAudio = true
         }
         PlaybackBridge.attach(this)
@@ -1174,8 +1185,9 @@ internal class Playback(
                     val style = session.captionStyle
                     val subs =
                         withContext(Dispatchers.IO) {
-                            pending =
-                                openPlaybackVideo(
+                            // Independent reads can overlap on high-latency shares.
+                            val opening = async {
+                                pending = openPlaybackVideo(
                                     activity.applicationContext,
                                     m.db,
                                     req.source,
@@ -1184,7 +1196,7 @@ internal class Playback(
                                 ) {
                                     handler.post { if (current) fail("共享连接中断，请检查网络后重试") }
                                 }
-                            ensureActive()
+                            }
                             dir.mkdirs()
                             val fetched =
                                 runCatching {
@@ -1198,6 +1210,8 @@ internal class Playback(
                                         ) { !m.tools.isLocked(req.source, it) && (m.isPrivate(req.item) || !m.tools.isPrivate(req.source, it)) }
                                     }
                                     .getOrDefault(emptyList())
+                            opening.await()
+                            ensureActive()
                             if (manualSub == null) fetched
                             else {
                                 val local = File(dir, "manual.${manualSub.extension}")
@@ -1311,6 +1325,7 @@ internal class Playback(
                         if (!current || failure != null) break
                         ticks++
                         refreshMetrics()
+                        meter()
                         checkDecoder()
                         if (playing && ticks % 5 == 0) save()
                         if ((inBackgroundAudio || audioOnly) && !sensitive && ticks % 2 == 0) {
@@ -1381,6 +1396,7 @@ internal class Playback(
                     if (active && !audioOnly)
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     buffering = false
+                    meter()
                     player?.length?.takeIf { it > 0 }?.let { length = it }
                     checkSkips()
                     updatePipParams()
@@ -1400,6 +1416,7 @@ internal class Playback(
             }
             MediaPlayer.Event.Paused -> {
                 playing = false
+                meter(true)
                 buffering = false
                 visible = true
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1436,6 +1453,7 @@ internal class Playback(
             MediaPlayer.Event.Buffering -> {
                 bufferPercent = e.buffering.roundToInt().coerceIn(0, 100)
                 buffering = e.buffering < 100f
+                meter()
             }
             MediaPlayer.Event.ESAdded,
             MediaPlayer.Event.ESDeleted -> {
@@ -1491,6 +1509,7 @@ internal class Playback(
             vlc?.play()
             decoder?.play(true)
         } else {
+            pauseRequested = true
             toast = "未获得音频焦点，点播放重试"
             buffering = false
             visible = true
@@ -1500,6 +1519,7 @@ internal class Playback(
     fun pause() {
         if (!current) return
         pauseRequested = true
+        meter(true)
         stalledSeconds = 0
         decoder?.play(false)
         if (player?.isPlaying == true) player?.pause()
@@ -1523,6 +1543,7 @@ internal class Playback(
         }
         introChecked = true
         if (prefs.skip.outro > 0 && ms >= length - prefs.skip.outro * 1000L) cancelCredits()
+        meter(true)
         time = clampSeekTarget(ms, length)
         stalledSeconds = 0
         lastProgressTime = time
@@ -1635,7 +1656,7 @@ internal class Playback(
                 panel = null
                 val keepAudio =
                     !alternate && !closed &&
-                        !sensitive &&
+                        !protectedScreen &&
                         failure == null &&
                         hasStarted &&
                         (audioOnly || (m.backgroundAudio && playing && !pauseRequested))
@@ -1663,6 +1684,7 @@ internal class Playback(
     fun close() {
         if (closed) return
         closed = true
+        meter(true)
         job?.cancel()
         handler.removeCallbacksAndMessages(null)
         save()
@@ -1675,7 +1697,7 @@ internal class Playback(
         val nextReq = m.playing
         val switchingPublic =
             nextReq != null && nextReq.token != req.token && !m.isPrivate(nextReq.item)
-        val keepService = switchingPublic && (inBackgroundAudio || audioOnly || m.backgroundAudio)
+        val keepService = !protectedScreen && switchingPublic && (inBackgroundAudio || audioOnly || m.backgroundAudio)
         val wasActive = PlaybackBridge.active === this
         PlaybackBridge.detach(this, switchingPublic = keepService)
         if (wasActive && !keepService) PlaybackBridge.syncService(activity, false)
