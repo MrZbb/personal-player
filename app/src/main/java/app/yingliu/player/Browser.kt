@@ -418,6 +418,7 @@ fun LibraryPage(m: PlayerModel) {
             } else {
                 Label(page.label, if (small) 22 else 27, bold = true)
                 if (page == Page.Library && !small) {
+                    Label("  ${cards.size}", 17, Dim)
                     Spacer(Modifier.width(20.dp))
                     Segments(listOf("全部", "电影", "剧集"), m.category) { m.category = it }
                 }
@@ -457,14 +458,14 @@ fun LibraryPage(m: PlayerModel) {
             else ->
                 key(m.category) {
                     LazyVerticalGrid(
-                        GridCells.Adaptive(if (small) 106.dp else 124.dp),
+                        GridCells.Adaptive(if (small) 105.dp else 145.dp),
                         contentPadding = PaddingValues(bottom = 24.dp),
                         horizontalArrangement = Arrangement.spacedBy(15.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
                         items(cards, key = { it.episodeInfo()?.groupKey ?: it.key }) { e ->
                             val group = e.episodeInfo()?.let { groups[it.groupKey] }
-                            if (group == null) Clip(e, m, poster = true) else SeriesPoster(m, group)
+                            if (group == null) FilmTile(e) { m.detailId = e.key } else SeriesPoster(m, group)
                         }
                     }
                 }
@@ -544,6 +545,7 @@ fun Details(m: PlayerModel, e: Entry) {
         }
     @Composable
     fun info() {
+        if (!e.folder) FilmKicker(e, e.film.genres.take(2).joinToString("  /  "))
         Label(e.showTitle(group), if (small) 25 else 32, bold = true, lines = 3)
         if (episode != null)
             Label(e.episodeLabel(group), 17, Mint, true, Modifier.padding(top = 7.dp), lines = 2)
@@ -570,6 +572,7 @@ fun Details(m: PlayerModel, e: Entry) {
                 modifier = Modifier.padding(bottom = 10.dp),
             )
         Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -579,14 +582,25 @@ fun Details(m: PlayerModel, e: Entry) {
             if (resume) Tool(I.Replay, "从头播放", bg = Line) { m.play(e, true) }
         }
         if (e.folder) ProtectFolder(m, source, e.path)
-        else {
+    }
+    @Composable
+    fun body() {
+        if (!e.folder) {
             if (group != null) EpisodePicker(m, group, e)
-            if (!isPrivate) PlaylistButton(m, e)
-            VideoActions(m, e)
+            if (!isPrivate) Row(Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically) {
+                PlaylistButton(m, e)
+                VideoActions(m, e)
+            }
         }
         if (!e.folder && !isPrivate && !e.hidden) FilmLinks(m,e)
-        if (e.description.isNotEmpty())
-            Label(e.description, 16, Paper, modifier = Modifier.padding(top = 20.dp), lines = 60)
+        if (e.description.isNotBlank()) {
+            var expanded by remember(e.key) { mutableStateOf(false) }
+            Label("剧情简介", 19, bold = true, modifier = Modifier.padding(top = 22.dp, bottom = 7.dp))
+            Label(e.description, 16, Paper.copy(.83f), lines = if (expanded) Int.MAX_VALUE else 5)
+            if (e.description.length > 75 || e.description.count { it == '\n' } >= 4)
+                TextButton(onClick = { expanded = !expanded }) { Label(if (expanded) "收起" else "展开全文",14,Mint) }
+        }
         HorizontalDivider(Modifier.padding(vertical = 19.dp), color = Line)
         Label(
             if (source.name == source.host) source.endpoint()
@@ -620,41 +634,30 @@ fun Details(m: PlayerModel, e: Entry) {
             }
         }
     }
-    Column(
-        Modifier.fillMaxSize()
-            .background(Night)
-            .clickable(interactionSource = null, indication = null) {}
-            .verticalScroll(rememberScrollState())
-            .padding(Gap)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Tool(Icons.AutoMirrored.Rounded.ArrowBack, "返回") { m.detailId = null }
-            Label(
-                if (e.folder) "文件夹详情" else if (episode != null) "剧集详情" else "影片详情",
-                20,
-                bold = true,
-            )
-        }
-        Spacer(Modifier.height(24.dp))
-        if (small || e.folder) {
-            if (!e.folder)
-                Poster(
-                    e.withCover(group),
-                    modifier = Modifier.fillMaxWidth().aspectRatio(1.82f).clip(Round),
-                )
-            Spacer(Modifier.height(20.dp))
-            info()
-        } else
-            Row(horizontalArrangement = Arrangement.spacedBy(30.dp)) {
-                Poster(
-                    e.withCover(group),
-                    true,
-                    Modifier.fillMaxWidth(.32f)
-                        .widthIn(max = 265.dp)
-                        .aspectRatio(2f / 3)
-                        .clip(Round),
-                )
-                Column(Modifier.weight(1f)) { info() }
+    Column(Modifier.fillMaxSize().background(Night)
+        .clickable(interactionSource = null, indication = null) {}
+        .verticalScroll(rememberScrollState())) {
+        Box(Modifier.fillMaxWidth()) {
+            if (!e.folder) CinemaBackdrop(e.withCover(group), Modifier.matchParentSize())
+            Column(Modifier.fillMaxWidth().padding(horizontal = Gap, vertical = 16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Tool(Icons.AutoMirrored.Rounded.ArrowBack, "返回", bg = Night.copy(.45f)) { m.back() }
+                    Label(if(e.folder) "文件夹详情" else if(episode != null) "剧集详情" else "影片详情",16,
+                        modifier=Modifier.padding(start=10.dp))
+                }
+                if (small || e.folder) {
+                    Spacer(Modifier.height(if (e.folder) 16.dp else 106.dp))
+                    info()
+                } else {
+                    Row(Modifier.fillMaxWidth().padding(top=22.dp),
+                        horizontalArrangement = Arrangement.spacedBy(25.dp), verticalAlignment=Alignment.CenterVertically) {
+                        Poster(e.withCover(group), true, Modifier.widthIn(max=177.dp).fillMaxWidth(.24f)
+                            .aspectRatio(2f / 3).clip(Round).border(1.dp,Line,Round))
+                        Column(Modifier.weight(1f)) { info() }
+                    }
+                }
             }
+        }
+        Column(Modifier.fillMaxWidth().padding(horizontal=Gap).padding(bottom=28.dp)) { body() }
     }
 }

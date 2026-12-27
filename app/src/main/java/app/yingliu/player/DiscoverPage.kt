@@ -92,7 +92,7 @@ private fun Pill(
 }
 
 @Composable
-private fun Avatar(label: String, path: String, size: Dp) {
+internal fun Avatar(label: String, path: String, size: Dp) {
     val bitmap = cachedImage(path)
     val color = folderColors[(label.hashCode() and Int.MAX_VALUE) % folderColors.size]
     Box(Modifier.size(size).clip(CircleShape).background(color.copy(.14f)), Alignment.Center) {
@@ -106,11 +106,9 @@ private fun Avatar(label: String, path: String, size: Dp) {
 internal fun FilmLinks(m: PlayerModel, e: Entry) {
     val specs =
         listOfNotNull(
-            e.film.code.takeIf { it.isNotBlank() },
             e.film.rating
                 .takeIf { it > 0 }
                 ?.let { "${e.film.ratingSource} ★ ${it.stars()} / 5".trim() },
-            e.releaseYear().takeIf { it > 0 }?.let { "${it} 年" },
             e.film.minutes.takeIf { it > 0 && e.duration == 0L }?.let { "${it} 分钟" },
             e.film.subtitles.takeUnless { it == Subtitles.UNKNOWN }?.label,
         )
@@ -145,6 +143,10 @@ internal fun FilmLinks(m: PlayerModel, e: Entry) {
             ) {
                 items(names) { name ->
                     fun show() {
+                        if (category == Shelf.ACTORS) {
+                            m.inspect(FocusPage.Actor(name))
+                            return
+                        }
                         m.discovery.open(FilmRule().toggle(category, name))
                         m.nav(Page.Discover)
                     }
@@ -249,7 +251,7 @@ internal fun DiscoverPage(m: PlayerModel) {
                         d.open()
                         filtering = true
                     }
-                else -> CategoryGrid(d, index, searching)
+                else -> CategoryGrid(m, d, index, searching)
             }
     }
     if (filtering && index != null)
@@ -265,7 +267,7 @@ internal fun DiscoverPage(m: PlayerModel) {
 }
 
 @Composable
-private fun CategoryGrid(d: Discovery, index: DiscoveryIndex, query: String) {
+private fun CategoryGrid(m: PlayerModel, d: Discovery, index: DiscoveryIndex, query: String) {
     val shelf = d.shelf
     val actors = shelf == Shelf.ACTORS
     val names = index.groups.getValue(shelf).filter { it.label.contains(query.trim(), true) }
@@ -289,7 +291,7 @@ private fun CategoryGrid(d: Discovery, index: DiscoveryIndex, query: String) {
                 Column(
                     Modifier.clip(Round)
                         .background(Panel)
-                        .clickable { d.open(FilmRule().toggle(shelf, group.label)) }
+                        .clickable { if (actors) m.inspect(FocusPage.Actor(group.label)) else d.open(FilmRule().toggle(shelf, group.label)) }
                         .padding(horizontal = 12.dp, vertical = 16.dp),
                     horizontalAlignment =
                         if (actors) Alignment.CenterHorizontally else Alignment.Start,
@@ -431,7 +433,7 @@ private fun FilmResults(
 }
 
 @Composable
-private fun FilmTile(e: Entry, open: () -> Unit) {
+internal fun FilmTile(e: Entry, open: () -> Unit) {
     Column(Modifier.clip(Round).clickable(onClick = open)) {
         Box(Modifier.fillMaxWidth().aspectRatio(.72f).clip(Round)) {
             Poster(e, true, Modifier.fillMaxSize())

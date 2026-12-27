@@ -112,14 +112,14 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-val Night = Color(0xff0d1016)
-val Rail = Color(0xff12151c)
-val Panel = Color(0xff1a1e27)
+val Night = Color(0xff0b1015)
+val Rail = Color(0xff10171d)
+val Panel = Color(0xff182128)
 val Selected = Color(0xff203632)
 val Paper = Color(0xfff6f8fc)
 val Dim = Color(0xffa4acbb)
 val Line = Color.White.copy(.08f)
-val Mint = Color(0xff66e4c2)
+val Mint = Color(0xff75ebce)
 val Ink = Color(0xff0b211a)
 val Heart = Color(0xffff8498)
 val Round = RoundedCornerShape(13.dp)
@@ -293,7 +293,7 @@ fun Empty(
 
 @Composable
 private fun PlayerApp(m: PlayerModel) {
-    BackHandler(m.playing == null && (m.page != Page.Home || m.detailId != null)) { m.back() }
+    BackHandler(m.playing == null && (m.page != Page.Home || m.focus.isNotEmpty())) { m.back() }
     val holder = rememberSaveableStateHolder()
     val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     LaunchedEffect(owner, m.initialized, m.automaticScan, m.sync.enabled) {
@@ -327,9 +327,7 @@ private fun PlayerApp(m: PlayerModel) {
                                         else -> LibraryPage(m)
                                     }
                                 }
-                                m.detailId?.let { id ->
-                                    m.entries.firstOrNull { it.key == id }?.let { Details(m, it) }
-                                }
+                                FocusOverlay(m)
                             }
                             if (narrow) Navigation(m, true)
                         }

@@ -130,7 +130,7 @@ fun Home(m: PlayerModel) {
     val recent =
         remember(videos) {
             videos
-                .sortedByDescending { it.modified }
+                .sortedByDescending { it.addedAt.takeIf { at -> at > 0 } ?: it.modified }
                 .distinctBy { it.episodeInfo()?.groupKey ?: it.key }
                 .map { e -> e.episodeInfo()?.let { series[it.groupKey]?.selected } ?: e }
         }
@@ -145,7 +145,7 @@ fun Home(m: PlayerModel) {
     val small = LocalCompact.current
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val gap = Gap
-        val heroHeight = if (small) 310.dp else (maxWidth * .303f).coerceIn(258.dp, 375.dp)
+        val heroHeight = if (small) 340.dp else (maxWidth * .42f).coerceIn(342.dp, 454.dp)
         val itemWidth =
             if (small) (maxWidth - 2 * gap - 14.dp) / 2 else (maxWidth - 2 * gap - 42.dp) / 4
         val dirWidth =
@@ -156,114 +156,7 @@ fun Home(m: PlayerModel) {
                 Box(Modifier.fillMaxWidth().height(heroHeight)) {
                     HorizontalPager(pager, Modifier.fillMaxSize()) { idx ->
                         val e = hero[idx]
-                        val episode = e.episodeInfo()
-                        val group = episode?.let { series[it.groupKey] }
-                        val title = e.showTitle(group)
-                        val active = m.resume && e.progress > 0 && !e.completed
-                        val src = m.sources.firstOrNull { it.id == e.source }
-                        Box(Modifier.fillMaxSize()) {
-                            Poster(
-                                e.withCover(group),
-                                modifier =
-                                    Modifier.align(Alignment.CenterEnd)
-                                        .fillMaxHeight()
-                                        .fillMaxWidth(if (small) 1f else .74f),
-                            )
-                            Box(
-                                Modifier.fillMaxSize()
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            0f to Night,
-                                            .27f to Night.copy(if (small) .75f else 1f),
-                                            .45f to Night.copy(.72f),
-                                            .8f to Night.copy(.06f),
-                                        )
-                                    )
-                            )
-                            Box(
-                                Modifier.fillMaxSize()
-                                    .background(
-                                        Brush.verticalGradient(
-                                            0f to Night.copy(.14f),
-                                            .5f to Color.Transparent,
-                                            1f to Night,
-                                        )
-                                    )
-                            )
-                            Column(
-                                Modifier.fillMaxHeight()
-                                    .padding(horizontal = gap, vertical = 12.dp)
-                                    .fillMaxWidth(if (small) 1f else .7f),
-                                verticalArrangement = Arrangement.Center,
-                            ) {
-                                if (small) Spacer(Modifier.height(18.dp))
-                                if (episode != null)
-                                    Label(e.episodeLabel(group), 15, Mint, bold = true)
-                                Label(
-                                    title,
-                                    if (small) 31 else if (title.length > 12) 34 else 44,
-                                    bold = true,
-                                )
-                                Row(
-                                    Modifier.padding(top = 9.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(9.dp),
-                                ) {
-                                    Label(
-                                        listOfNotNull(
-                                                src?.name,
-                                                if (e.duration > 0) clock(e.duration) else null,
-                                                sizeText(e.size),
-                                            )
-                                            .joinToString("   ·   "),
-                                        15,
-                                        Color(0xffc3c9d3),
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    Label(
-                                        e.resolution,
-                                        12,
-                                        Paper,
-                                        true,
-                                        Modifier.border(
-                                                1.dp,
-                                                Dim.copy(.65f),
-                                                RoundedCornerShape(4.dp),
-                                            )
-                                            .padding(horizontal = 5.dp, vertical = 1.dp),
-                                    )
-                                }
-                                if (active)
-                                    Row(
-                                        Modifier.padding(top = 15.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        ProgressBar(e.fraction, Modifier.width(118.dp))
-                                        Label(
-                                            "${clock(e.progress)}  /  ${clock(e.duration)}",
-                                            14,
-                                            Dim,
-                                            modifier = Modifier.padding(start = 12.dp),
-                                        )
-                                    }
-                                Row(
-                                    Modifier.padding(top = 20.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Primary(
-                                        if (active) "继续播放"
-                                        else if (episode != null && e in history) "继续追剧" else "播放"
-                                    ) {
-                                        m.play(e)
-                                    }
-                                    HeartButton(e, m, Color.White.copy(.12f))
-                                    Tool(I.Info, "影片详情", bg = Color.White.copy(.12f)) {
-                                        m.detailId = e.key
-                                    }
-                                }
-                            }
-                        }
+                        Spotlight(m, e, e.episodeInfo()?.let { series[it.groupKey] })
                     }
                     Row(
                         Modifier.align(Alignment.TopEnd).padding(end = gap, top = 16.dp),
@@ -317,6 +210,16 @@ fun Home(m: PlayerModel) {
                 }
                 Spacer(Modifier.height(10.dp))
             }
+            if (history.isNotEmpty() && recent.any { it !in history }) item {
+                ShelfHeader("新入片库", "全部影片") { m.nav(Page.Library) }
+                LazyRow(contentPadding = PaddingValues(horizontal = gap), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    items(recent.filter { it !in history }.take(16), key = { it.key }) { e ->
+                        Box(Modifier.width(if (small) 114.dp else 145.dp)) {
+                            FilmTile(e) { m.detailId = e.key }
+                        }
+                    }
+                }
+            }
             item {
                 val folders = library.filter { it.folder && !it.hidden }
                 val favorites = folders.filter { it.favorite }
@@ -363,7 +266,7 @@ fun Home(m: PlayerModel) {
 }
 
 @Composable
-private fun ShelfHeader(title: String, action: String, onClick: () -> Unit) {
+internal fun ShelfHeader(title: String, action: String, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = Gap).height(46.dp),
         verticalAlignment = Alignment.CenterVertically,

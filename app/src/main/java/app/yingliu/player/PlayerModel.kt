@@ -79,7 +79,18 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     }
 
     var location by mutableStateOf<Location?>(null)
-    var detailId by mutableStateOf<String?>(null)
+    internal var focus by mutableStateOf<List<FocusPage>>(emptyList())
+        private set
+    var detailId: String?
+        get() = (focus.lastOrNull() as? FocusPage.Film)?.key
+        set(id) {
+            focus = if (id == null) emptyList() else listOf(FocusPage.Film(id))
+        }
+
+    internal fun inspect(target: FocusPage) {
+        val at = focus.indexOf(target)
+        focus = if (at >= 0) focus.take(at + 1) else (focus + target).takeLast(16)
+    }
     var playing by mutableStateOf<PlayRequest?>(null)
     var pendingDeletion by mutableStateOf<VideoDeletion?>(null)
         private set
@@ -221,7 +232,7 @@ class PlayerModel(app: Application) : AndroidViewModel(app) {
     fun back() {
         when {
             playing != null -> exitPlayer()
-            detailId != null -> detailId = null
+            focus.isNotEmpty() -> focus = focus.dropLast(1)
             page == Page.Files && location?.let { it.path != it.source.root } == true ->
                 location?.let { open(it.source, parent(it.path)) }
             page == Page.Search || page == Page.History -> page = prior
