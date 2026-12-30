@@ -251,6 +251,7 @@ fun FilesPage(m: PlayerModel) {
                         Tool(I.MoreVert, "当前目录", Dim, edge = 38) { show = true }
                         DropdownMenu(show, { show = false }, containerColor = Panel) {
                             ProtectFolder(m, s, dir) { show = false }
+                            UpdateFolderButton(m, s, dir) { show = false }
                         }
                     }
                 }
@@ -581,7 +582,16 @@ fun Details(m: PlayerModel, e: Entry) {
             HeartButton(e, m, Line)
             if (resume) Tool(I.Replay, "从头播放", bg = Line) { m.play(e, true) }
         }
-        if (e.folder) ProtectFolder(m, source, e.path)
+        if (e.folder) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ProtectFolder(m, source, e.path)
+                UpdateFolderButton(m, source, e.path)
+            }
+        }
     }
     @Composable
     fun body() {

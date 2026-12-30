@@ -104,11 +104,9 @@ internal fun Avatar(label: String, path: String, size: Dp) {
 
 @Composable
 internal fun FilmLinks(m: PlayerModel, e: Entry) {
+    FilmRatings(e.film)
     val specs =
         listOfNotNull(
-            e.film.rating
-                .takeIf { it > 0 }
-                ?.let { "${e.film.ratingSource} ★ ${it.stars()} / 5".trim() },
             e.film.minutes.takeIf { it > 0 && e.duration == 0L }?.let { "${it} 分钟" },
             e.film.subtitles.takeUnless { it == Subtitles.UNKNOWN }?.label,
         )
@@ -144,7 +142,8 @@ internal fun FilmLinks(m: PlayerModel, e: Entry) {
                 items(names) { name ->
                     fun show() {
                         if (category == Shelf.ACTORS) {
-                            m.inspect(FocusPage.Actor(name))
+                            val person = e.film.actors.first { it.name == name }
+                            m.inspect(FocusPage.Actor(name, e.source, person.personId))
                             return
                         }
                         m.discovery.open(FilmRule().toggle(category, name))
@@ -167,6 +166,7 @@ internal fun FilmLinks(m: PlayerModel, e: Entry) {
             }
         }
     }
+    if (e.film.stills.isNotEmpty()) StillGallery(e.film.stills)
 }
 
 @Composable
@@ -427,14 +427,17 @@ private fun FilmResults(
                 horizontalArrangement = Arrangement.spacedBy(if (small) 12.dp else 18.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
-                items(rows, key = { it.key }) { e -> FilmTile(e) { m.detailId = e.key } }
+                items(rows, key = { it.key }) { e ->
+                    FilmTile(e, rule.ratingSource) { m.detailId = e.key }
+                }
             }
         }
     }
 }
 
 @Composable
-internal fun FilmTile(e: Entry, open: () -> Unit) {
+internal fun FilmTile(e: Entry, ratingSource: String = "", open: () -> Unit) {
+    val score = e.film.scoreFor(ratingSource)
     Column(Modifier.clip(Round).clickable(onClick = open)) {
         Box(Modifier.fillMaxWidth().aspectRatio(.72f).clip(Round)) {
             Poster(e, true, Modifier.fillMaxSize())
@@ -446,9 +449,9 @@ internal fun FilmTile(e: Entry, open: () -> Unit) {
                         )
                     )
             )
-            if (e.film.rating > 0)
+            if (score > 0)
                 Label(
-                    "★ ${e.film.rating.stars()}",
+                    "★ ${score.stars()}",
                     14,
                     Color(0xffffd17b),
                     true,
@@ -626,6 +629,23 @@ private fun FilterDialog(
                                     Icon(I.ChevronRight, null, tint = Dim)
                                 }
                             }
+                        }
+                        if (index.ratingSources.isNotEmpty() || current.ratingSource.isNotEmpty()) {
+                            Options(
+                                "评分来源",
+                                (index.ratingSources + current.ratingSource)
+                                    .filter(String::isNotEmpty)
+                                    .distinct(),
+                                current.ratingSource.ifEmpty { null },
+                                { it },
+                            ) {
+                                draft = current.copy(ratingSource = it.orEmpty())
+                            }
+                            Label(
+                                if (current.ratingSource.isEmpty()) "不限来源时，按每部影片的主评分筛选和排序"
+                                else "仅看有 ${current.ratingSource} 评分的影片，按该分数筛选和排序",
+                                13, Dim, lines = 2,
+                            )
                         }
                         Options("评分 · 五分制", Score.entries, current.score, { it.label }) {
                             draft = current.copy(score = it)

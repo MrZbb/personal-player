@@ -76,7 +76,7 @@ internal object Vault {
     }
 }
 
-class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 4) {
+class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 5) {
     init {
         setWriteAheadLoggingEnabled(true)
     }
@@ -101,12 +101,21 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 4) {
         addVersionTwo(db)
         addVersionThree(db)
         addVersionFour(db)
+        addVersionFive(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) addVersionTwo(db)
         if (oldVersion < 3) addVersionThree(db)
         if (oldVersion < 4) addVersionFour(db)
+        if (oldVersion < 5) addVersionFive(db)
+    }
+
+    private fun addVersionFive(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE library ADD COLUMN otherRatings TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE library ADD COLUMN stills TEXT NOT NULL DEFAULT ''")
+        // Unchanged NFO files may contain previously discarded secondary ratings.
+        db.execSQL("DELETE FROM scans")
     }
 
     private fun addVersionFour(db: SQLiteDatabase) {
@@ -263,6 +272,8 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 4) {
                 ratingSource = string("ratingSource"),
                 minutes = getInt(getColumnIndexOrThrow("minutes")),
                 actors = FilmInfo.actors(string("actors")),
+                otherRatings = FilmInfo.otherRatings(string("otherRatings")),
+                stills = many("stills"),
                 directors = many("directors"),
                 genres = many("genres"),
                 studios = many("studios"),
@@ -430,7 +441,7 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 4) {
                         """UPDATE library SET artwork='',poster='',title='',description='',duration=0,
                     progress=0,watched=0,progressAt=0,width=0,height=0,
                     code='',originalTitle='',releaseYear=0,minutes=0,filmRating=0,ratingSource='',
-                    actors='',directors='',genres='',studios='',collectionName='',onlineFilm='',
+                    actors='',directors='',genres='',studios='',collectionName='',onlineFilm='',otherRatings='',stills='',
                     subtitleType=0,embeddedSubs=0,addedAt=?,
                     onlineTitle='',onlinePlot='',onlinePoster='',onlineBackdrop='' WHERE source=? AND path=? AND (modified<>? OR size<>?)""",
                         arrayOf<Any>(now, source.id, item.path, item.modified, item.size),
@@ -550,6 +561,8 @@ class LibraryDb(ctx: Context) : SQLiteOpenHelper(ctx, "library.db", null, 4) {
         put("filmRating", e.film.rating)
         put("ratingSource", e.film.ratingSource)
         put("actors", e.film.actorData())
+        put("otherRatings", e.film.ratingsData())
+        put("stills", e.film.stills.joinToString("\n"))
         put("directors", e.film.directors.joinToString("\n"))
         put("genres", e.film.genres.joinToString("\n"))
         put("studios", e.film.studios.joinToString("\n"))

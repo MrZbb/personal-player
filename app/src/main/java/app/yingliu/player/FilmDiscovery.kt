@@ -125,6 +125,7 @@ internal data class FilmGroup(val label: String, val count: Int, val image: Stri
 internal class DiscoveryIndex(publicEntries: List<Entry>) {
     val films = publicEntries.filter { !it.folder && !it.hidden }.map(::IndexedFilm)
     val years = films.map { it.year }.filter { it > 0 }.distinct().sortedDescending()
+    val ratingSources = films.flatMap { it.entry.film.ratings().keys }.distinct().sorted()
     val groups =
         categories.associateWith { shelf ->
             val counts = mutableMapOf<String, Int>()
@@ -149,7 +150,8 @@ internal class DiscoveryIndex(publicEntries: List<Entry>) {
                 FilmOrder.ADDED ->
                     compareByDescending<IndexedFilm> { it.entry.addedAt }.then(byName)
                 FilmOrder.RATING ->
-                    compareByDescending<IndexedFilm> { it.entry.film.rating }.then(byName)
+                    compareByDescending<IndexedFilm> { it.entry.film.scoreFor(rule.ratingSource) }
+                        .then(byName)
                 FilmOrder.YEAR -> compareByDescending<IndexedFilm> { it.year }.then(byName)
                 FilmOrder.LENGTH ->
                     compareByDescending<IndexedFilm> { it.entry.runningTime() }.then(byName)
@@ -171,6 +173,7 @@ internal data class FilmRule(
     val added: Added? = null,
     val favorite: Boolean = false,
     val order: FilmOrder = FilmOrder.ADDED,
+    val ratingSource: String = "",
 ) {
     fun toggle(shelf: Shelf, value: String): FilmRule {
         require(shelf in categories)
@@ -193,7 +196,9 @@ internal data class FilmRule(
             val e = item.entry
             if (favorite && !e.favorite || watched != null && e.watchState != watched)
                 return@match false
-            if (score != null && !score.includes(e.film.rating)) return@match false
+            val value = e.film.scoreFor(ratingSource)
+            if (ratingSource.isNotEmpty() && value <= 0 || score != null && !score.includes(value))
+                return@match false
             if (
                 year > 0 && item.year != year ||
                     year < 0 && item.year !in today.year - 2..today.year
@@ -231,6 +236,7 @@ internal data class FilmRule(
     fun chips() =
         buildList<Pair<String, FilmRule>> {
             selected.forEach { (shelf, values) -> values.forEach { add(it to toggle(shelf, it)) } }
+            if (ratingSource.isNotEmpty()) add("来源 · $ratingSource" to copy(ratingSource = ""))
             score?.let { add("评分 ${it.label}" to copy(score = null)) }
             if (year != 0) add((if (year < 0) "近三年" else "${year} 年") to copy(year = 0))
             duration?.let { add(it.label to copy(duration = null)) }
@@ -252,6 +258,7 @@ internal data class FilmRule(
             .put("year", year)
             .put("order", order.name)
             .put("score", score?.name)
+            .put("ratingSource", ratingSource)
             .put("duration", duration?.name)
             .put("quality", quality)
             .put("subs", subs?.name)
@@ -271,6 +278,7 @@ internal data class FilmRule(
                 year = obj.optInt("year"),
                 order = find("order", FilmOrder.entries) ?: FilmOrder.ADDED,
                 score = find("score", Score.entries),
+                ratingSource = ratingSite(obj.optString("ratingSource")),
                 quality = obj.optString("quality"),
                 duration = find("duration", LengthFilter.entries),
                 subs = find("subs", Subtitles.entries),

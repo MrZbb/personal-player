@@ -32,16 +32,32 @@ private fun versionNumber(name: String): Long? =
 
 internal data class Update(val file: Entry, val name: String, val number: Long)
 
-internal fun nextUpdate(source: Source, files: List<Entry>, current: String): Update? {
+internal data class UpdateTarget(val source: Source, val path: String)
+
+internal fun Source.supportsUpdateDirectory(directory: String): Boolean =
+    (kind == SourceKind.DAV || kind == SourceKind.SMB) &&
+        allows(directory) &&
+        !isServerRoot(directory)
+
+internal fun Source.updateLocation(directory: String): String =
+    if (kind == SourceKind.SMB) "smb://${endpoint()}${networkPath(directory)}"
+    else endpoint() + networkPath(directory)
+
+internal fun nextUpdate(
+    source: Source,
+    files: List<Entry>,
+    current: String,
+    directory: String = source.root,
+): Update? {
     val installed = versionNumber(current) ?: return null
-    if (source.kind != SourceKind.DAV) return null
+    if (!source.supportsUpdateDirectory(directory)) return null
     return files
         .asSequence()
         .filter {
             !it.folder &&
                 !it.hidden &&
                 it.source == source.id &&
-                parent(it.path) == source.root &&
+                parent(it.path) == directory &&
                 it.size in 1L..200L * 1024 * 1024 &&
                 it.name.startsWith("yingliu-") &&
                 it.name.endsWith("-arm64.apk")
@@ -101,14 +117,27 @@ internal class AppUpdates(private val m: PlayerModel, private val prefs: SharedP
         get() = m.getApplication<android.app.Application>()
 
     private var sourceId by mutableStateOf(prefs.getString("updateSource", null))
-    val sources
-        get() = m.sources.filter { it.kind == SourceKind.DAV && !m.tools.isPrivate(it, it.root) }
+    private var targetPath by mutableStateOf(prefs.getString("updatePath", null))
 
-    val source
+    val sources
         get() =
-            sources.let { list ->
-                list.find { it.id == sourceId } ?: list.singleOrNull()?.takeIf { sourceId == null }
+            m.sources.filter {
+                it.supportsUpdateDirectory(it.root) && !m.tools.isPrivate(it, it.root)
             }
+
+    val target: UpdateTarget?
+        get() {
+            val id = sourceId
+            if (id != null) {
+                val found = m.sources.find { it.id == id } ?: return null
+                val dir = targetPath ?: found.root
+                if (!found.supportsUpdateDirectory(dir) || m.tools.isPrivate(found, dir))
+                    return null
+                return UpdateTarget(found, dir)
+            }
+            val single = sources.singleOrNull() ?: return null
+            return UpdateTarget(single, single.root)
+        }
 
     var automatic by mutableStateOf(prefs.getBoolean("checkForUpdate", false))
         private set
@@ -141,28 +170,34 @@ internal class AppUpdates(private val m: PlayerModel, private val prefs: SharedP
             }
         }
 
-    fun select(s: Source?) {
-        if (s?.id == sourceId) return
+    fun select(s: Source?, path: String? = s?.root) {
+        val nextId = s?.id
+        val nextPath = if (s == null) null else path ?: s.root
+        if (s != null && (!s.supportsUpdateDirectory(nextPath!!) || m.tools.isPrivate(s, nextPath)))
+            return
+        if (nextId == sourceId && nextPath == (targetPath ?: s?.root)) return
         cancel()
-        sourceId = s?.id
+        sourceId = nextId
+        targetPath = nextPath
         automatic = false
         candidate = null
         ready = false
         status = ""
         prefs.edit {
             putString("updateSource", sourceId)
+            putString("updatePath", targetPath)
             putBoolean("checkForUpdate", false)
             remove("updateCheckedAt")
         }
     }
 
     fun reconcile() {
-        if (m.initialized && sourceId != null && source == null) select(null)
+        if (m.initialized && sourceId != null && target == null) select(null)
     }
 
     fun enable(value: Boolean) {
-        val s = source ?: return
-        select(s)
+        val current = target ?: return
+        select(current.source, current.path)
         automatic = value
         prefs.edit { putBoolean("checkForUpdate", value) }
         if (value) checkIfDue()
@@ -181,7 +216,7 @@ internal class AppUpdates(private val m: PlayerModel, private val prefs: SharedP
         busy = false
     }
 
-    private fun perform(message: String, action: suspend () -> Unit) {
+    private fun perform(message: String, kind: SourceKind? = null, action: suspend () -> Unit) {
         if (busy) return
         busy = true
         status = message
@@ -199,7 +234,9 @@ internal class AppUpdates(private val m: PlayerModel, private val prefs: SharedP
                             is NoSpace -> "可用空间不足，请清理后重试"
                             is android.content.ActivityNotFoundException,
                             is SecurityException -> "系统禁止安装或缺少安装器，请用文件管理器手动更新"
-                            else -> "操作失败，请检查 WebDAV 连接、安装包及存储空间后重试"
+                            else ->
+                                if (kind == SourceKind.SMB) errorText(e)
+                                else "操作失败，请检查网络连接、安装包及存储空间后重试"
                         }
                 } finally {
                     if (isActive) busy = false
@@ -208,20 +245,25 @@ internal class AppUpdates(private val m: PlayerModel, private val prefs: SharedP
     }
 
     fun check(manual: Boolean = true) {
-        val s = source ?: return
+        val current = target ?: return
         if (busy) return
-        select(s)
+        select(current.source, current.path)
         prefs.edit { putLong("updateCheckedAt", System.currentTimeMillis()) }
         candidate = null
         ready = false
-        perform("正在检查版本…") {
+        perform("正在检查版本…", current.source.kind) {
             val update =
                 withContext(Dispatchers.IO) {
-                    Share.connect(s, m.db.password(s)).use {
-                        nextUpdate(s, it.list(s.root), BuildConfig.VERSION_NAME)
+                    Share.connect(current.source, m.db.password(current.source)).use {
+                        nextUpdate(
+                            current.source,
+                            it.list(current.path),
+                            BuildConfig.VERSION_NAME,
+                            current.path,
+                        )
                     }
                 }
-            if (source != s || update != null && m.isPrivate(update.file)) {
+            if (target != current || update != null && m.isPrivate(update.file)) {
                 status = "来源已变化，请重新检查"
                 return@perform
             }
@@ -236,11 +278,12 @@ internal class AppUpdates(private val m: PlayerModel, private val prefs: SharedP
     private fun archive(update: Update) = File(ctx.cacheDir, "updates/${update.name}.apk")
 
     fun download() {
-        val s = source ?: return
+        val current = target ?: return
+        val s = current.source
         val update = candidate ?: return
         val entry = update.file
-        if (s.id != entry.source || m.isPrivate(entry)) return
-        perform("正在下载…") {
+        if (s.id != entry.source || parent(entry.path) != current.path || m.isPrivate(entry)) return
+        perform("正在下载…", s.kind) {
             withContext(Dispatchers.IO) {
                 val apk = archive(update)
                 val dir = checkNotNull(apk.parentFile)
@@ -267,7 +310,7 @@ internal class AppUpdates(private val m: PlayerModel, private val prefs: SharedP
                     part.delete()
                 }
             }
-            if (s == source && !m.isPrivate(entry)) {
+            if (target == current && !m.isPrivate(entry)) {
                 ready = true
                 status = "映流 ${update.name} 已通过签名和版本校验"
             } else status = "来源已变化，请重新检查"
@@ -275,9 +318,16 @@ internal class AppUpdates(private val m: PlayerModel, private val prefs: SharedP
     }
 
     fun install(activity: MainActivity) {
+        val current = target ?: return
         val update = candidate ?: return
-        if (!ready || source?.id != update.file.source || m.isPrivate(update.file)) return
-        perform("正在验证安装包…") {
+        if (
+            !ready ||
+                current.source.id != update.file.source ||
+                parent(update.file.path) != current.path ||
+                m.isPrivate(update.file)
+        )
+            return
+        perform("正在验证安装包…", current.source.kind) {
             if (!activity.packageManager.canRequestPackageInstalls()) {
                 status = "请允许映流安装应用，返回后再次点「安装更新」"
                 activity.startActivity(
@@ -312,13 +362,39 @@ internal class AppUpdates(private val m: PlayerModel, private val prefs: SharedP
 }
 
 @Composable
+internal fun UpdateFolderButton(
+    m: PlayerModel,
+    source: Source,
+    path: String,
+    onClose: () -> Unit = {},
+) {
+    if (!source.supportsUpdateDirectory(path) || m.tools.isPrivate(source, path)) return
+    val selected = m.updates.target == UpdateTarget(source, path)
+    TextButton(
+        onClick = {
+            onClose()
+            if (!selected) m.updates.select(source, path)
+            m.updates.dialog = true
+        }
+    ) {
+        Icon(I.SystemUpdate, null, tint = Mint)
+        Label(if (selected) " 检查版本更新" else " 设为版本更新目录", 15, Mint)
+    }
+}
+
+@Composable
 internal fun UpdateDialog(m: PlayerModel) {
     val u = m.updates
     val sources = u.sources
-    LaunchedEffect(m.initialized, sources) { u.reconcile() }
+    val target = u.target
+    LaunchedEffect(m.initialized, sources, target) { u.reconcile() }
     if (!u.dialog || m.playing != null || m.addDialog || !m.initialized) return
     val activity = LocalActivity.current as MainActivity
-    val source = u.source
+    val options = buildList {
+        if (target != null && target.path != target.source.root) add(target)
+        sources.forEach { add(UpdateTarget(it, it.root)) }
+    }
+    val hasServerWideSmb = m.sources.any { it.kind == SourceKind.SMB && it.share.isEmpty() }
     AlertDialog(
         onDismissRequest = { u.dialog = false },
         title = { Label("版本更新 · ${BuildConfig.VERSION_NAME}", 21, bold = true) },
@@ -327,21 +403,42 @@ internal fun UpdateDialog(m: PlayerModel) {
                 Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Label("从所选 WebDAV 的起始目录检查映流安装包。只读取该层目录，下载和安装都由你确认。", 14, Dim, lines = 4)
-                if (sources.isEmpty()) Label("请先添加一个非私密的 WebDAV 来源。", 15, lines = 2)
-                sources.forEach { s ->
+                Label("从所选 SMB 或 WebDAV 目录检查映流安装包。只读取该层目录，下载和安装都由你确认。", 14, Dim, lines = 4)
+                if (options.isEmpty()) {
+                    Label(
+                        if (hasServerWideSmb)
+                            "已有 SMB 服务器连接，请先在「文件」中进入存放安装包的共享文件夹，点右上角「⋮ → 设为版本更新目录」；或添加带共享路径的 SMB / WebDAV 来源。"
+                        else "请先添加一个非私密的 SMB 或 WebDAV 来源。",
+                        15,
+                        lines = 5,
+                    )
+                }
+                options.forEach { option ->
+                    val s = option.source
+                    val title =
+                        if (option.path != s.root) "${s.name} · ${option.path.substringAfterLast('/')}"
+                        else s.name
                     Row(
-                        Modifier.fillMaxWidth().clickable(enabled = !u.busy) { u.select(s) },
+                        Modifier.fillMaxWidth().clickable(enabled = !u.busy) {
+                            u.select(s, option.path)
+                        },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        RadioButton(s == source, onClick = { u.select(s) }, enabled = !u.busy)
+                        RadioButton(
+                            option == target,
+                            onClick = { u.select(s, option.path) },
+                            enabled = !u.busy,
+                        )
                         Column(Modifier.weight(1f)) {
-                            Label(s.name, 16)
-                            Label(s.endpoint() + s.networkPath(s.root), 13, Dim, lines = 2)
+                            Label(title, 16)
+                            Label(s.updateLocation(option.path), 13, Dim, lines = 2)
                         }
                     }
                 }
-                if (source != null) {
+                if (options.isNotEmpty() && hasServerWideSmb) {
+                    Label("也可在「文件」中进入任意 SMB 或 WebDAV 文件夹，点右上角「⋮ → 设为版本更新目录」。", 13, Dim, lines = 3)
+                }
+                if (target != null) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Label("前台每天自动检查", 16, modifier = Modifier.weight(1f))
                         Switch(u.automatic, u::enable, enabled = !u.busy)
@@ -354,7 +451,16 @@ internal fun UpdateDialog(m: PlayerModel) {
         },
         confirmButton = {
             when {
-                sources.isEmpty() ->
+                options.isEmpty() && hasServerWideSmb ->
+                    TextButton(
+                        onClick = {
+                            u.dialog = false
+                            m.nav(Page.Files)
+                        }
+                    ) {
+                        Label("去文件页选择", 16, Mint)
+                    }
+                options.isEmpty() ->
                     TextButton(
                         onClick = {
                             u.dialog = false
@@ -367,8 +473,8 @@ internal fun UpdateDialog(m: PlayerModel) {
                 u.ready -> TextButton(onClick = { u.install(activity) }) { Label("安装更新", 16, Mint) }
                 u.candidate != null -> TextButton(onClick = u::download) { Label("下载更新", 16, Mint) }
                 else ->
-                    TextButton(onClick = { u.check() }, enabled = source != null) {
-                        Label("立即检查", 16, if (source == null) Dim else Mint)
+                    TextButton(onClick = { u.check() }, enabled = target != null) {
+                        Label("立即检查", 16, if (target == null) Dim else Mint)
                     }
             }
         },

@@ -252,25 +252,37 @@ fun Poster(e: Entry, portrait: Boolean = false, modifier: Modifier = Modifier) {
 private val LocalPlayer = staticCompositionLocalOf<PlayerModel?> { null }
 
 @Composable
-internal fun cachedImage(name: String): ImageBitmap? {
+internal fun cachedImage(name: String): ImageBitmap? = loadArtwork(name).bitmap
+
+internal data class ArtworkState(val bitmap: ImageBitmap? = null, val loading: Boolean = true)
+
+@Composable
+internal fun loadArtwork(name: String, attempt: Int = 0): ArtworkState {
     val ctx = LocalContext.current
     val model = LocalPlayer.current
-    val source = if ("-emby-" in name) model?.sources?.find { it.kind == SourceKind.EMBY && name.startsWith("${it.id}-emby-") } else null
-    var bitmap by remember(name) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(name, source) {
-        if (validSegment(name))
-            bitmap = withContext(Dispatchers.IO) {
+    val source =
+        if ("-emby-" in name)
+            model?.sources?.find { it.kind == SourceKind.EMBY && name.startsWith("${it.id}-emby-") }
+        else null
+    var state by remember(name, source, attempt) { mutableStateOf(ArtworkState()) }
+    LaunchedEffect(name, source, attempt) {
+        val bitmap =
+            if (!validSegment(name)) null
+            else withContext(Dispatchers.IO) {
                 val file = File(ctx.cacheDir, "covers/$name")
                 if (!file.exists() && source != null && model != null) {
                     runCatching { model.art.fetchEmby(source, name, model.db) }
                 }
                 if (!file.isFile) return@withContext null
                 val id = "$name-${file.lastModified()}"
-                (covers[id] ?: BitmapFactory.decodeFile(file.path)?.also { covers.put(id, it) })
-                    ?.asImageBitmap()
+                val image =
+                    covers[id] ?: BitmapFactory.decodeFile(file.path)?.also { covers.put(id, it) }
+                if (image == null && source != null) file.delete()
+                image?.asImageBitmap()
             }
+        state = ArtworkState(bitmap, false)
     }
-    return bitmap
+    return state
 }
 
 @Composable

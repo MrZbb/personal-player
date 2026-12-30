@@ -343,7 +343,7 @@ fun SettingsPage(m: PlayerModel) {
             HorizontalDivider(color = Line)
             ViewingSettings(m)
             HorizontalDivider(color = Line)
-            OptionRow(I.SystemUpdate, "版本更新", "当前版本 ${BuildConfig.VERSION_NAME} · 通过 WebDAV 检查新版") {
+            OptionRow(I.SystemUpdate, "版本更新", "当前版本 ${BuildConfig.VERSION_NAME} · 通过 SMB 或 WebDAV 检查新版") {
                 m.updates.dialog = true
             }
         }

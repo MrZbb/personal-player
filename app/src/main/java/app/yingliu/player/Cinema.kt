@@ -22,7 +22,7 @@ import kotlinx.coroutines.withContext
 
 internal sealed interface FocusPage {
     data class Film(val key: String) : FocusPage
-    data class Actor(val name: String) : FocusPage
+    data class Actor(val name: String, val source: String = "", val personId: String = "") : FocusPage
 }
 
 internal fun actorCredits(public: List<Entry>, name: String): List<Entry> =
@@ -45,7 +45,7 @@ internal fun FocusOverlay(m: PlayerModel) {
                 if (entry != null) Details(m, entry)
                 else LaunchedEffect(page) { if (target == page) m.back() }
             }
-            is FocusPage.Actor -> ActorProfile(m, target.name)
+            is FocusPage.Actor -> ActorProfile(m, target)
         }
     }
 }
@@ -104,7 +104,8 @@ internal fun Spotlight(m: PlayerModel, e: Entry, group: Series?) {
 }
 
 @Composable
-internal fun ActorProfile(m: PlayerModel, name: String) {
+internal fun ActorProfile(m: PlayerModel, actor: FocusPage.Actor) {
+    val name = actor.name
     val public = m.tools.browsingLibrary
     var credits by remember(public, name) { mutableStateOf<List<Entry>?>(null) }
     LaunchedEffect(public, name) { credits = withContext(Dispatchers.Default) { actorCredits(public, name) } }
@@ -116,7 +117,12 @@ internal fun ActorProfile(m: PlayerModel, name: String) {
             films.isEmpty() -> Empty(I.Person, "暂无可见作品") { Primary("返回", Icons.AutoMirrored.Rounded.ArrowBack) { m.back() } }
             else -> {
                 val rated = films.filter { it.film.rating > 0 }
-                val avatar = films.firstNotNullOfOrNull { it.film.actors.firstOrNull { a -> a.name == name && a.image.isNotBlank() }?.image }.orEmpty()
+                val avatar = remember(films, actor) {
+                    actorReference(films, actor)?.second?.image
+                        ?: films.firstNotNullOfOrNull { film ->
+                            film.film.actors.firstOrNull { a -> a.name == name && a.image.isNotBlank() }?.image
+                        }.orEmpty()
+                }
                 val featured = rated.maxByOrNull { it.film.rating } ?: films.first()
                 var order by remember(name) { mutableIntStateOf(0) }
                 val shown = remember(films, order) { when (order) {
@@ -145,6 +151,7 @@ internal fun ActorProfile(m: PlayerModel, name: String) {
                                     }
                                 }
                             }
+                            ActorBiography(m, films, actor)
                             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),verticalAlignment=Alignment.CenterVertically) {
                                 Segments(listOf("最新","高分","未看"),order) { order = it }
                                 TextButton(onClick = { m.discovery.open(FilmRule().toggle(Shelf.ACTORS, name)); m.nav(Page.Discover) }) { Label("组合筛选",14,Mint) }

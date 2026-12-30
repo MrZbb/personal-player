@@ -3,6 +3,7 @@ package app.yingliu.player
 import java.io.File
 import java.io.IOException
 import java.time.Instant
+import java.time.LocalDate
 import java.util.Locale
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -36,6 +37,37 @@ internal fun embyItemId(path: String): String =
 private fun embyImage(source: String, item: String, type: String, tag: String): String =
     if (tag.isBlank() || !idPattern.matches(item)) ""
     else "$source-emby-$type-$item-${identifier(tag).take(16)}.jpg"
+
+private val ratingTag = Regex("""评分 · ([^·]{1,40}) · ([0-5](?:[.][0-9]{1,5})?)/5""")
+private val primaryTag = Regex("""评分 · ([^·]{1,40})""")
+private val imageName = Regex("""([pba]|[gt][0-9]{1,2})-([a-zA-Z0-9_-]{1,128})-[a-f0-9]{16}\.jpg""")
+
+internal fun stillThumbnail(name: String) = name.replaceFirst("-emby-g", "-emby-t")
+
+private fun stills(source: String, id: String, tags: JSONArray?): List<String> {
+    if (tags == null) return emptyList()
+    // The first backdrop is already the film header. Preserve the remaining server indices.
+    val seen = mutableSetOf<String>()
+    return buildList {
+        for (index in 0 until minOf(tags.length(), 64)) {
+            if (tags.isNull(index)) continue
+            val key = tags.optString(index)
+            if (key.isBlank() || !seen.add(key) || index == 0) continue
+            add(embyImage(source, id, "g$index", key))
+        }
+    }
+}
+
+internal data class ActorDetails(
+    val birthday: String,
+    val birthplace: String,
+    val aliases: String,
+    val height: String,
+    val overview: String,
+) {
+    val empty
+        get() = listOf(birthday, birthplace, aliases, height, overview).all(String::isBlank)
+}
 
 internal fun embyEntry(source: String, library: String, data: JSONObject): Entry {
     val id = checkedId(data.text("Id"))
@@ -72,6 +104,20 @@ internal fun embyEntry(source: String, library: String, data: JSONObject): Entry
             }
             .merge(Entry(source, "$title.$extension").externalSubtitles(emptyList()))
     val rating = normalizedRating(data.optDouble("CommunityRating", 0.0), 10.0)
+    val primary =
+        if (rating <= 0) ""
+        else
+            tags.firstNotNullOfOrNull { tag ->
+                primaryTag.matchEntire(tag)?.let { ratingSite(it.groupValues[1]).ifEmpty { null } }
+            } ?: "Emby"
+    val scores = linkedMapOf<String, Double>()
+    for (label in tags) {
+        val match = ratingTag.matchEntire(label) ?: continue
+        val site = ratingSite(match.groupValues[1])
+        val value = normalizedRating(match.groupValues[2].toDouble(), 5.0)
+        if (site.isNotEmpty() && site != primary && value > 0) scores.putIfAbsent(site, value)
+        if (scores.size >= 16) break
+    }
     return Entry(
         source = source,
         path = "${checkedId(library)}/$episode$id.$extension",
@@ -95,8 +141,9 @@ internal fun embyEntry(source: String, library: String, data: JSONObject): Entry
                 original = data.text("OriginalTitle"),
                 year = data.optInt("ProductionYear"),
                 rating = rating,
-                ratingSource =
-                    if (rating <= 0) "" else if ("评分 · JavDB" in tags) "JavDB" else "Emby",
+                ratingSource = primary,
+                otherRatings = scores,
+                stills = stills(source, id, data.optJSONArray("BackdropImageTags")),
                 minutes = (duration / 60000).toInt(),
                 actors =
                     people
@@ -105,6 +152,7 @@ internal fun embyEntry(source: String, library: String, data: JSONObject): Entry
                             Performer(
                                 it.text("Name"),
                                 embyImage(source, it.text("Id"), "a", it.text("PrimaryImageTag")),
+                                it.text("Id").takeIf(idPattern::matches).orEmpty(),
                             )
                         },
                 directors = people.filter { it.text("Type") == "Director" }.map { it.text("Name") },
@@ -268,7 +316,9 @@ internal class EmbyShare(private val source: Source, session: CharArray) : Share
                 "Fields" to
                     "CommunityRating,Overview,Studios,People,Genres,Tags,OriginalTitle,DateCreated,ProductionYear,MediaStreams,Size,SeriesName,ParentIndexNumber,UserData,UserDataLastPlayedDate",
                 "EnableUserData" to "true",
-                "SortBy" to "DateCreated,SortName",
+                // Bulk imports can tie on both date and sort name. Emby needs a unique final
+                // key to keep tied items on the same side of each StartIndex boundary.
+                "SortBy" to "DateCreated,SortName,Id",
                 "SortOrder" to "Descending",
                 "Limit" to "100",
             )
@@ -298,28 +348,75 @@ internal class EmbyShare(private val source: Source, session: CharArray) : Share
         }
     }
 
+    fun actorDetails(person: Performer): ActorDetails {
+        val id = checkedId(person.personId)
+        val data = api.json("Users/$uid/Items/$id")
+        if (
+            data.text("Id") != id ||
+                data.text("Type") != "Person" ||
+                data.text("Name") != person.name
+        )
+            throw SourceProblem("演员资料已变更，请刷新片库")
+        val birthday =
+            runCatching { LocalDate.parse(data.text("PremiereDate").take(10)) }
+                .getOrNull()
+                ?.takeIf { it.year >= 1850 && !it.isAfter(LocalDate.now()) }
+        val lines = data.text("Overview").take(4000).lines().map(String::trim)
+        fun field(label: String) =
+            lines.firstOrNull { it.startsWith(label) }?.removePrefix(label)?.trim().orEmpty()
+        return ActorDetails(
+            birthday?.toString().orEmpty(),
+            data
+                .optJSONArray("ProductionLocations")
+                .strings()
+                .distinct()
+                .joinToString("、")
+                .take(200),
+            field("别名：").take(500),
+            field("身高：").take(30),
+            lines
+                .filterNot { it.startsWith("别名：") || it.startsWith("身高：") }
+                .joinToString("\n")
+                .trim(),
+        )
+    }
+
     fun image(name: String): ByteArray {
         require(name.startsWith("${source.id}-emby-"))
         val match =
-            Regex("""([pba])-([a-zA-Z0-9_-]{1,128})-[a-f0-9]{16}\.jpg""")
-                .matchEntire(name.removePrefix("${source.id}-emby-")) ?: throw IOException()
+            imageName.matchEntire(name.removePrefix("${source.id}-emby-")) ?: throw IOException()
         val kind = match.groupValues[1]
         val id = checkedId(match.groupValues[2])
-        val type = if (kind == "b") "Backdrop/0" else "Primary"
+        val type =
+            when (kind.first()) {
+                'b' -> "Backdrop/0"
+                'g',
+                't' -> {
+                    val index = kind.drop(1).toInt()
+                    if (index !in 1..63) throw IOException()
+                    "Backdrop/$index"
+                }
+                else -> "Primary"
+            }
         val width =
-            when (kind) {
-                "b" -> 1280
-                "p" -> 640
+            when (kind.first()) {
+                'g' -> 2560
+                't' -> 400
+                'b' -> 1280
+                'p' -> 640
                 else -> 180
             }
-        return api.send(
-                "Items/$id/Images/$type",
-                mapOf("MaxWidth" to width.toString(), "Format" to "jpg", "Quality" to "85"),
+        val dimensions =
+            mutableMapOf(
+                "MaxWidth" to width.toString(),
+                "Format" to "jpg",
+                "Quality" to if (kind.startsWith("g")) "95" else "85",
             )
-            .use {
-                if (it.header("Content-Type")?.startsWith("image/") != true) throw IOException()
-                it.limitedBytes(6L * 1024 * 1024)
-            }
+        if (kind.first() in "gt") dimensions["MaxHeight"] = width.toString()
+        return api.send("Items/$id/Images/$type", dimensions).use {
+            if (it.header("Content-Type")?.startsWith("image/") != true) throw IOException()
+            it.limitedBytes(6L * 1024 * 1024)
+        }
     }
 
     fun subtitles(item: Entry, dir: File, encoding: SubtitleEncoding): List<File> {

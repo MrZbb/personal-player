@@ -1,0 +1,32 @@
+--- a/yingliu-amane/verify.py
++++ b/yingliu-amane/verify.py
+@@ -141,6 +141,9 @@
+         "director": list(dict.fromkeys(clean(s) for s in p.get("directors", []) if clean(s)))[:8],
+         "actor": list(dict.fromkeys(actors))[:40],
+         "rating": r,
++        "scores": [
++            score for site in ("javdb", "dmm") if (score := rating(n, meta["raw"], site))
++        ],
+     }
+ 
+ 
+--- a/yingliu-emby/amane_overlay.py
++++ b/yingliu-emby/amane_overlay.py
+@@ -69,4 +69,17 @@
+         if score.is_finite() and 0 < score <= 5:
+             add("rating", format(score * 2, "f"))
+             add("tag", "评分 · " + r["source"])
++    # Keep the authoritative score and expose independent five-star ratings as tags.
++    for score in extra.get("scores", []):
++        source = score.get("source")
++        if source not in ("DMM", "JavDB"):
++            continue
++        label = "评分 · " + source
++        current = [tag.text or "" for tag in movie.findall("tag")]
++        if any(tag == label or tag.startswith(label + " · ") for tag in current):
++            continue
++        if re.fullmatch(r"[0-5](?:[.][0-9]{1,5})?", str(score.get("value", ""))):
++            value = Decimal(str(score["value"]))
++            if 0 < value <= 5:
++                add("tag", f"{label} · {value:f}/5")
+     return ET.tostring(movie, encoding="utf-8", xml_declaration=True)

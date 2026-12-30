@@ -55,6 +55,39 @@ class EmbyShareTest {
     }
 
     @Test
+    fun tiedItemsKeepUniqueOrderAcrossFullAndPartialPages() {
+        MockWebServer().use { server ->
+            val share = EmbyShare(source(server), session.toCharArray())
+            val ids = (705 downTo 1).toList()
+            for (page in ids.chunked(100)) {
+                val rows =
+                    page.joinToString(",") { id ->
+                        """{"Id":"$id","Name":"同名","DateCreated":"2026-12-27T12:00:00Z"}"""
+                    }
+                server.enqueue(json("""{"Items":[$rows],"TotalRecordCount":705}"""))
+            }
+
+            assertEquals(ids.map { "3/$it.mp4" }, share.list("3").map { it.path })
+            assertEquals(8, server.requestCount)
+            repeat(8) { page ->
+                val url = server.takeRequest().requestUrl!!
+                assertEquals("DateCreated,SortName,Id", url.queryParameter("SortBy"))
+                assertEquals((page * 100).toString(), url.queryParameter("StartIndex"))
+            }
+        }
+    }
+
+    @Test
+    fun duplicateAcrossPagesStillRejectsIncompleteLibrary() {
+        MockWebServer().use { server ->
+            val share = EmbyShare(source(server), session.toCharArray())
+            server.enqueue(json("""{"Items":[{"Id":"3"},{"Id":"2"}],"TotalRecordCount":4}"""))
+            server.enqueue(json("""{"Items":[{"Id":"2"},{"Id":"1"}],"TotalRecordCount":4}"""))
+            assertThrows(SourceProblem::class.java) { share.list("3") }
+        }
+    }
+
+    @Test
     fun metadataAndProgressUseFiveStarsMillisecondsAndSafeKeys() {
         val film =
             embyEntry(

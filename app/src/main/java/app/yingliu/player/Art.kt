@@ -71,14 +71,36 @@ class Art(private val ctx: Context) {
         require(validSegment(name) && name.startsWith("${source.id}-emby-"))
         imageSlots.withPermit {
             if (cached(name)) return@withPermit
-            val data = Share.connect(source, db.password(source)).use { (it as EmbyShare).image(name) }
-            val bitmap = readBitmap(data,if (name.startsWith("${source.id}-emby-a-")) 180 else 1280) ?: return@withPermit
+            val data =
+                Share.connect(source, db.password(source)).use { (it as EmbyShare).image(name) }
+            val kind = name.substringAfter("${source.id}-emby-").first()
             val tmp = File.createTempFile("image", ".tmp", dir)
             try {
-                tmp.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 88, it)) }
+                if (kind == 'g') {
+                    // The gallery will decode the file for display. Do not recompress the JPEG.
+                    val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(data, 0, data.size, info)
+                    if (info.outWidth !in 1..2560 || info.outHeight !in 1..2560) return@withPermit
+                    if (info.outMimeType != "image/jpeg") return@withPermit
+                    tmp.writeBytes(data)
+                } else {
+                    val max =
+                        when (kind) {
+                            'a' -> 180
+                            't' -> 400
+                            else -> 1280
+                        }
+                    val bitmap = readBitmap(data, max) ?: return@withPermit
+                    try {
+                        tmp.outputStream().use {
+                            check(bitmap.compress(Bitmap.CompressFormat.JPEG, 88, it))
+                        }
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
                 check(tmp.renameTo(File(dir, name)))
             } finally {
-                bitmap.recycle()
                 tmp.delete()
             }
         }
@@ -101,7 +123,9 @@ class Art(private val ctx: Context) {
     }
 
     fun remove(item: Entry) {
-        for (name in listOf(item.artwork, item.poster) + item.film.actors.map { it.image }) {
+        val stills = item.film.stills.flatMap { listOf(it, stillThumbnail(it)) }
+        for (name in
+            listOf(item.artwork, item.poster) + item.film.actors.map { it.image } + stills) {
             if (name.startsWith("${item.source}-") && validSegment(name)) File(dir, name).delete()
         }
     }

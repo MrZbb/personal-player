@@ -10,7 +10,24 @@ import org.xml.sax.InputSource
 import org.xml.sax.helpers.DefaultHandler
 
 /** Only locally cached file names are used for display. NFO thumbnail URLs are never requested. */
-data class Performer(val name: String, val image: String = "")
+data class Performer(val name: String, val image: String = "", val personId: String = "")
+
+private val sourceName = Regex("""[\p{L}\p{N}][\p{L}\p{N} ._+-]{0,39}""")
+
+internal fun ratingSite(label: String): String {
+    val name = label.trim().takeIf(sourceName::matches) ?: return ""
+    return when (name.lowercase(Locale.ROOT)) {
+        "javdb" -> "JavDB"
+        "dmm",
+        "dmm.com" -> "DMM"
+        "tmdb",
+        "themoviedb" -> "TMDB"
+        "imdb" -> "IMDb"
+        "emby" -> "Emby"
+        "nfo" -> "NFO"
+        else -> name
+    }
+}
 
 enum class Subtitles(val label: String) {
     UNKNOWN("未识别"),
@@ -34,7 +51,22 @@ data class FilmInfo(
     val studios: List<String> = emptyList(),
     val collection: String = "",
     val subtitles: Subtitles = Subtitles.UNKNOWN,
+    val otherRatings: Map<String, Double> = emptyMap(),
+    val stills: List<String> = emptyList(),
 ) {
+    private val mainSite = if (rating > 0) ratingSite(ratingSource).ifEmpty { "NFO" } else ""
+
+    fun scoreFor(site: String): Double =
+        when {
+            site.isEmpty() || site == mainSite && rating > 0 -> rating
+            else -> otherRatings[site] ?: 0.0
+        }
+
+    fun ratings(): Map<String, Double> = buildMap {
+        if (rating > 0) put(mainSite, rating)
+        for ((site, value) in otherRatings) if (site !in this) put(site, value)
+    }
+
     fun supplement(other: FilmInfo): FilmInfo =
         copy(
             code = code.ifBlank { other.code },
@@ -42,13 +74,17 @@ data class FilmInfo(
             year = year.takeIf { it > 0 } ?: other.year,
             rating = rating.takeIf { it > 0 } ?: other.rating,
             ratingSource = if (rating > 0) ratingSource else other.ratingSource,
+            otherRatings =
+                (other.ratings() + otherRatings) - (if (rating > 0) mainSite else other.mainSite),
+            stills = stills.ifEmpty { other.stills },
             minutes = minutes.takeIf { it > 0 } ?: other.minutes,
             actors =
                 actors
                     .ifEmpty { other.actors }
                     .map { a ->
                         if (a.image.isNotBlank()) a
-                        else other.actors.find { it.name == a.name } ?: a
+                        else
+                            a.copy(image = other.actors.find { it.name == a.name }?.image.orEmpty())
                     },
             directors = directors.ifEmpty { other.directors },
             genres = genres.ifEmpty { other.genres },
@@ -59,8 +95,12 @@ data class FilmInfo(
 
     fun actorData() =
         JSONArray()
-            .also { out -> actors.forEach { out.put(JSONArray().put(it.name).put(it.image)) } }
+            .also { out ->
+                actors.forEach { out.put(JSONArray().put(it.name).put(it.image).put(it.personId)) }
+            }
             .toString()
+
+    fun ratingsData() = if (otherRatings.isEmpty()) "" else JSONObject(otherRatings).toString()
 
     fun onlineData() =
         JSONObject()
@@ -81,17 +121,30 @@ data class FilmInfo(
                         val a = JSONArray(raw)
                         List(a.length()) {
                             val p = a.getJSONArray(it)
-                            Performer(p.getString(0), p.optString(1))
+                            Performer(p.getString(0), p.optString(1), p.optString(2))
                         }
                     }
                     .getOrDefault(emptyList())
+
+        fun otherRatings(raw: String): Map<String, Double> {
+            if (raw.isBlank()) return emptyMap()
+            val data = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyMap()
+            return buildMap {
+                for (key in data.keys()) {
+                    val site = ratingSite(key)
+                    val score = normalizedRating(data.optDouble(key, 0.0), 5.0)
+                    if (site.isNotEmpty() && score > 0) put(site, score)
+                    if (size >= 16) break
+                }
+            }
+        }
 
         fun online(raw: String): FilmInfo =
             runCatching {
                     val o = JSONObject(raw)
                     FilmInfo(
                         year = o.optInt("year"),
-                        rating = o.optDouble("rating", 0.0),
+                        rating = normalizedRating(o.optDouble("rating", 0.0), 5.0),
                         ratingSource = "TMDB",
                         original = o.optString("original"),
                         actors = o.optJSONArray("actors").strings().map { Performer(it) },
@@ -133,6 +186,7 @@ private class MovieHandler : DefaultHandler() {
     private var selected = 0
     private var rating = 0.0
     private var provider = ""
+    private val scores = linkedMapOf<String, Double>()
     private var subs = Subtitles.UNKNOWN
 
     override fun resolveEntity(publicId: String?, systemId: String?) = InputSource(StringReader(""))
@@ -147,10 +201,14 @@ private class MovieHandler : DefaultHandler() {
             thumb = ""
         }
         if (tag == "rating" && (path.size == 2 || (path.size == 3 && path[1] == "ratings"))) {
-            source = a.getValue("name").orEmpty().take(60)
+            source = ratingSite(a.getValue("name").orEmpty())
+            val maximum = a.getValue("max")
             scale =
-                a.getValue("max")?.toDoubleOrNull()
-                    ?: if (source.equals("javdb", true)) 5.0 else 10.0
+                when {
+                    maximum != null -> maximum.toDoubleOrNull() ?: 0.0
+                    source == "JavDB" || source == "DMM" -> 5.0
+                    else -> 10.0
+                }
             priority =
                 when {
                     source.equals("javdb", true) -> 4
@@ -193,6 +251,8 @@ private class MovieHandler : DefaultHandler() {
                     parent == "rating" &&
                     tag == "value") -> {
                 val normalized = normalizedRating(value.toDoubleOrNull() ?: 0.0, scale)
+                if (normalized > 0 && source.isNotEmpty() && scores.size < 16)
+                    scores.putIfAbsent(source, normalized)
                 if (normalized > 0 && priority > selected) {
                     rating = normalized
                     provider = source
@@ -227,6 +287,7 @@ private class MovieHandler : DefaultHandler() {
                 year = year.takeIf { it in 1800..2199 } ?: 0,
                 rating = rating,
                 ratingSource = provider,
+                otherRatings = scores - provider,
                 minutes = mins.takeIf { it in 1..10080 } ?: 0,
                 actors = actors,
                 directors = names("director"),
